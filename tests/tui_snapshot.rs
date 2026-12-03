@@ -26,13 +26,13 @@ fn render(a: &mut App, t: &mut Terminal<TestBackend>) -> String {
 
 #[test]
 fn main_screen_wide() {
-    let (mut a, mut t, _d) = app(180, 34);
+    let (mut a, mut t, _d) = app(180, 46);
     insta::assert_snapshot!("main_wide", render(&mut a, &mut t));
 }
 
 #[test]
 fn main_screen_narrow_shows_all_sessions() {
-    let (mut a, mut t, _d) = app(120, 34);
+    let (mut a, mut t, _d) = app(120, 42);
     a.show_all = true;
     a.refresh(NOW);
     insta::assert_snapshot!("main_narrow_all", render(&mut a, &mut t));
@@ -61,6 +61,8 @@ fn detail_and_help_render() {
     ] {
         assert!(out.contains(want), "missing {want}:\n{out}");
     }
+    let tmp = _d.path().to_string_lossy().to_string();
+    insta::assert_snapshot!("detail_subagent", out.replace(&tmp, "<tmp>"));
     a.detail = false;
     a.help = true;
     assert!(render(&mut a, &mut t).contains("STATUS"));

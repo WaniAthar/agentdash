@@ -1,4 +1,7 @@
 //! The dashboard. Reads the DB read-only, polls by last event id, tails transcripts.
+//! Visual first: big-digit tiles, a token-flow chart, a fleet bar chart, context gauges,
+//! and an agent tree whose rows carry an activity lane and a token bar. Exact numbers
+//! live in the detail popup (enter).
 use crate::config::{self, Config};
 use crate::db::{self, Event};
 use crate::extras::export_value;
@@ -12,7 +15,8 @@ use ratatui::crossterm::event::{
 };
 use ratatui::prelude::*;
 use ratatui::widgets::{
-    Block, BorderType, Cell, Clear, Paragraph, Row as TRow, Sparkline, Table, TableState, Wrap,
+    Axis, Bar, BarChart, BarGroup, Block, BorderType, Cell, Chart, Clear, Dataset, GraphType,
+    LegendPosition, LineGauge, Paragraph, Row as TRow, Table, TableState, Wrap,
 };
 use rusqlite::Connection;
 use std::collections::{HashMap, HashSet};
@@ -23,9 +27,21 @@ use std::time::{Duration, Instant};
 // eviction if a dashboard left open for days gets heavy.
 const WINDOW_MS: i64 = 24 * 3600 * 1000;
 const LOG_KINDS: [&str; 6] = ["all", "tools", "agents", "waits", "errors", "lifecycle"];
+/// Activity lane: LANE columns of BUCKET_MS each (30 x 20 s = last 10 minutes).
+const LANE: usize = 30;
+const BUCKET_MS: i64 = 20_000;
 
 const ACC: Color = Color::Cyan;
 const ACC2: Color = Color::Magenta;
+const PALETTE: [Color; 4] = [Color::Cyan, Color::Magenta, Color::Green, Color::Blue];
+
+/// Stable color per session (hash of the id), shared by tree, chart and stream.
+pub fn scolor(sid: &str) -> Color {
+    let h = sid
+        .bytes()
+        .fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+    PALETTE[h as usize % PALETTE.len()]
+}
 
 pub struct Row {
     pub key: String,
@@ -54,6 +70,7 @@ pub struct App {
     pub paused: bool,
     pub detail: bool,
     pub help: bool,
+    pub show_log: bool,
     pub filter: String,
     pub editing: bool,
     pub log_session_only: bool,
@@ -61,6 +78,12 @@ pub struct App {
     pub toast: Option<(String, i64)>,
     pub now: i64,
     pub spark: Vec<u64>,
+    /// Per session: tokens per minute, last 60 minutes.
+    pub series: Vec<(String, Vec<u64>)>,
+    /// Row key -> events per lane bucket.
+    pub activity: HashMap<String, [u32; LANE]>,
+    /// Row key -> when it started waiting (permission/input).
+    pub wait_since: HashMap<String, i64>,
     pub tok_hour: u64,
     pub tok_today: u64,
     pub cost_today: Option<f64>,
@@ -84,6 +107,7 @@ impl App {
             paused: false,
             detail: false,
             help: false,
+            show_log: true,
             filter: String::new(),
             editing: false,
             log_session_only: false,
@@ -91,6 +115,9 @@ impl App {
             toast: None,
             now: 0,
             spark: vec![],
+            series: vec![],
+            activity: HashMap::new(),
+            wait_since: HashMap::new(),
             tok_hour: 0,
             tok_today: 0,
             cost_today: None,
@@ -137,6 +164,7 @@ impl App {
             self.rebuild();
         }
         self.metrics();
+        self.lanes();
     }
 
     fn rebuild(&mut self) {
@@ -207,14 +235,28 @@ impl App {
             .and_then(|d| d.and_local_timezone(Local).earliest())
             .map_or(self.now, |d| d.timestamp_millis());
         let mid_min = midnight.div_euclid(60_000);
+        let owner: HashMap<&str, &str> = self
+            .sessions
+            .iter()
+            .flat_map(|s| {
+                s.root
+                    .walk()
+                    .into_iter()
+                    .filter_map(move |a| a.transcript.as_deref().map(|p| (p, s.id.as_str())))
+            })
+            .collect();
         let mut spark = vec![0u64; 60];
+        let mut per: HashMap<String, Vec<u64>> = HashMap::new();
         let (mut hour, mut today, mut cost) = (0u64, 0u64, None::<f64>);
-        for t in self.tails.values() {
+        for (path, t) in &self.tails {
+            let sid = owner.get(path.as_str()).copied().unwrap_or("?");
             for (&m, b) in t.minutes.range(mid_min.min(now_min - 59)..) {
                 let sum: u64 = b.iter().sum();
                 if m > now_min - 60 && m <= now_min {
+                    let i = (59 - (now_min - m)) as usize;
                     hour += sum;
-                    spark[(59 - (now_min - m)) as usize] += sum;
+                    spark[i] += sum;
+                    per.entry(sid.to_string()).or_insert_with(|| vec![0; 60])[i] += sum;
                 }
                 if m >= mid_min {
                     today += sum;
@@ -224,10 +266,54 @@ impl App {
                 }
             }
         }
+        let mut series: Vec<(String, Vec<u64>)> = per.into_iter().collect();
+        series.sort_by_key(|(_, v)| std::cmp::Reverse(v.iter().sum::<u64>()));
+        self.series = series;
         self.spark = spark;
         self.tok_hour = hour;
         self.tok_today = today;
         self.cost_today = cost;
+    }
+
+    fn lanes(&mut self) {
+        let start = self.now - LANE as i64 * BUCKET_MS;
+        let mut act: HashMap<String, [u32; LANE]> = HashMap::new();
+        let mut wait: HashMap<String, i64> = HashMap::new();
+        for e in &self.events {
+            let key = match &e.agent_id {
+                Some(a) => format!("{}/{a}", e.session_id),
+                None => e.session_id.clone(),
+            };
+            match e.event.as_str() {
+                "PermissionRequest" => {
+                    wait.insert(key.clone(), e.ts);
+                }
+                "Notification"
+                    if matches!(
+                        e.label.as_deref(),
+                        Some("permission_prompt" | "idle_prompt")
+                    ) =>
+                {
+                    wait.entry(key.clone()).or_insert(e.ts);
+                }
+                "PostToolUse" | "PostToolUseFailure" | "PermissionDenied" | "UserPromptSubmit"
+                | "SubagentStop" | "Stop" | "SessionEnd" => {
+                    wait.remove(&key);
+                }
+                _ => {}
+            }
+            if e.ts >= start
+                && matches!(
+                    e.event.as_str(),
+                    "PreToolUse" | "UserPromptSubmit" | "SubagentStart" | "PreCompact"
+                )
+            {
+                let i = ((e.ts - start) / BUCKET_MS).clamp(0, LANE as i64 - 1) as usize;
+                act.entry(key).or_insert([0; LANE])[i] += 1;
+            }
+        }
+        self.activity = act;
+        self.wait_since = wait;
     }
 
     fn selected_row(&self) -> Option<&Row> {
@@ -304,6 +390,7 @@ impl App {
             }
             KeyCode::Enter => self.detail = !self.detail,
             KeyCode::Char('?') => self.help = !self.help,
+            KeyCode::Char('l') => self.show_log = !self.show_log,
             KeyCode::Char('p') => {
                 self.paused = !self.paused;
                 self.say(if self.paused {
@@ -312,8 +399,14 @@ impl App {
                     "refresh resumed"
                 });
             }
-            KeyCode::Char('f') => self.log_kind = (self.log_kind + 1) % LOG_KINDS.len(),
-            KeyCode::Char('t') => self.log_session_only = !self.log_session_only,
+            KeyCode::Char('f') => {
+                self.log_kind = (self.log_kind + 1) % LOG_KINDS.len();
+                self.show_log = true;
+            }
+            KeyCode::Char('t') => {
+                self.log_session_only = !self.log_session_only;
+                self.show_log = true;
+            }
             KeyCode::Char('e') => self.export(),
             KeyCode::Char('b') => self.toggle_block(),
             _ => {}
@@ -407,14 +500,14 @@ fn push_children(
         rows.push(Row {
             key: format!("{sid}/{}", a.id),
             session: si,
-            prefix: format!("{indent}{}", if last { "└─ " } else { "├─ " }),
+            prefix: format!("{indent}{}", if last { "└─" } else { "├─" }),
             master: false,
             running: 0,
             totals: a.totals.clone(),
             cost: cfg.cost(&a.totals),
             agent: c,
         });
-        let next = format!("{indent}{}", if last { "   " } else { "│  " });
+        let next = format!("{indent}{}", if last { "  " } else { "│ " });
         push_children(&a.children, si, sid, &next, internal, cfg, rows);
     }
 }
@@ -426,6 +519,17 @@ pub fn human(n: u64) -> String {
         0..=999 => n.to_string(),
         1_000..=999_999 => format!("{:.1}k", n as f64 / 1e3),
         _ => format!("{:.2}M", n as f64 / 1e6),
+    }
+}
+
+/// Compact form for big digits: 3 significant-ish chars.
+fn compact(n: u64) -> String {
+    match n {
+        0..=999 => n.to_string(),
+        1_000..=9_999 => format!("{:.1}k", n as f64 / 1e3),
+        10_000..=999_999 => format!("{}k", n / 1000),
+        1_000_000..=9_999_999 => format!("{:.1}M", n as f64 / 1e6),
+        _ => format!("{}M", n / 1_000_000),
     }
 }
 
@@ -453,15 +557,27 @@ fn project(cwd: &str) -> &str {
     cwd.rsplit('/').find(|s| !s.is_empty()).unwrap_or(cwd)
 }
 
-fn model_short(m: &str) -> String {
-    m.strip_prefix("claude-").unwrap_or(m).to_string()
-}
-
 fn dim() -> Style {
     Style::new().add_modifier(Modifier::DIM)
 }
 
-/// Status as text + glyph; color is extra, never the only signal.
+fn bold(c: Color) -> Style {
+    Style::new().fg(c).add_modifier(Modifier::BOLD)
+}
+
+fn status_color(st: Status) -> Color {
+    match st {
+        Status::Running => Color::Green,
+        Status::Waiting => Color::Yellow,
+        Status::Compacting => Color::Magenta,
+        Status::Failed => Color::Red,
+        Status::Idle => Color::Blue,
+        Status::Done => Color::Cyan,
+        Status::Ended | Status::Stale => Color::Gray,
+    }
+}
+
+/// Status as glyph + text; color is extra, never the only signal.
 fn pill(st: Status) -> Span<'static> {
     let solid = |t: &'static str, bg: Color| {
         Span::styled(
@@ -477,41 +593,88 @@ fn pill(st: Status) -> Span<'static> {
         Status::Waiting => solid(" ⚠ WAIT ", Color::Yellow),
         Status::Compacting => solid(" ⟳ CMPCT", Color::Magenta),
         Status::Failed => solid(" ✖ FAIL ", Color::Red),
-        Status::Idle => Span::styled(
-            " ◌ IDLE ",
-            Style::new().fg(Color::Blue).add_modifier(Modifier::BOLD),
-        ),
+        Status::Idle => Span::styled(" ◌ IDLE ", bold(Color::Blue)),
         Status::Done => Span::styled(" ✔ DONE ", Style::new().fg(ACC)),
         Status::Ended => Span::styled(" ■ END  ", dim()),
         Status::Stale => Span::styled(" ☠ STALE", dim().add_modifier(Modifier::ITALIC)),
     }
 }
 
-fn ctx_bar(ctx: u64, window: u64) -> Line<'static> {
+/// 3-row block font for the stat tiles.
+fn glyph3(c: char) -> [&'static str; 3] {
+    match c {
+        '0' => ["█▀█", "█ █", "▀▀▀"],
+        '1' => ["▀█ ", " █ ", "▀▀▀"],
+        '2' => ["▀▀█", "█▀▀", "▀▀▀"],
+        '3' => ["▀▀█", " ▀█", "▀▀▀"],
+        '4' => ["█ █", "▀▀█", "  ▀"],
+        '5' => ["█▀▀", "▀▀█", "▀▀▀"],
+        '6' => ["█▀▀", "█▀█", "▀▀▀"],
+        '7' => ["▀▀█", "  █", "  ▀"],
+        '8' => ["█▀█", "█▀█", "▀▀▀"],
+        '9' => ["█▀█", "▀▀█", "▀▀▀"],
+        '.' => [" ", " ", "▄"],
+        'k' => ["█  ", "█▄▀", "▀ ▀"],
+        'M' => ["█▄ ▄█", "█ ▀ █", "▀   ▀"],
+        '$' => ["▄█▀", "▀█▄", "▀▀ "],
+        _ => ["   ", "▀▀▀", "   "],
+    }
+}
+
+fn big(s: &str, style: Style) -> Vec<Line<'static>> {
+    let mut rows = [String::new(), String::new(), String::new()];
+    for (i, c) in s.chars().enumerate() {
+        let g = glyph3(c);
+        for r in 0..3 {
+            if i > 0 {
+                rows[r].push(' ');
+            }
+            rows[r].push_str(g[r]);
+        }
+    }
+    rows.into_iter()
+        .map(|r| Line::from(Span::styled(r, style)))
+        .collect()
+}
+
+const LOGO: [&str; 2] = [
+    "▄▀█ █▀▀ █▀▀ █▄ █ ▀█▀ █▀▄ ▄▀█ █▀ █ █",
+    "█▀█ █▄█ ██▄ █ ▀█  █  █▄▀ █▀█ ▄█ █▀█",
+];
+
+/// Horizontal bar with eighth-block resolution.
+fn hbar(v: u64, max: u64, width: usize) -> String {
+    const EIGHTHS: [char; 9] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'];
+    if max == 0 {
+        return " ".repeat(width);
+    }
+    let units = ((v as f64 / max as f64) * (width * 8) as f64).round() as usize;
+    let units = units.clamp(usize::from(v > 0), width * 8);
+    let mut s = "█".repeat(units / 8);
+    if units % 8 > 0 {
+        s.push(EIGHTHS[units % 8]);
+    }
+    let n = s.chars().count();
+    s + &" ".repeat(width - n)
+}
+
+fn ctx_gauge(ctx: u64, window: u64) -> Line<'static> {
     if ctx == 0 || window == 0 {
-        return Line::from(Span::styled("·····  —", dim())).right_aligned();
+        return Line::from(Span::styled("        ·", dim())).right_aligned();
     }
     let pct = (ctx * 100 / window).min(999);
-    let filled = ((pct + 10) / 20).min(5) as usize;
     let color = match pct {
         0..=59 => Color::Green,
         60..=84 => Color::Yellow,
         _ => Color::Red,
     };
+    let filled = ((pct + 10) / 20).min(5) as usize;
     Line::from(vec![
         Span::styled("▰".repeat(filled), Style::new().fg(color)),
         Span::styled("▱".repeat(5 - filled), dim()),
-        Span::raw(format!("{pct:>4}%")),
+        Span::raw(format!("{pct:>3}%")),
     ])
     .right_aligned()
-}
-
-fn num(n: u64) -> Cell<'static> {
-    if n == 0 {
-        Cell::from(Line::from(Span::styled("—", dim())).right_aligned())
-    } else {
-        Cell::from(Line::from(human(n)).right_aligned())
-    }
 }
 
 fn panel<'a>(title: &'a str) -> Block<'a> {
@@ -519,25 +682,33 @@ fn panel<'a>(title: &'a str) -> Block<'a> {
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(ACC).add_modifier(Modifier::DIM))
         .title(Line::from(vec![
-            Span::styled("⟦ ", Style::new().fg(ACC)),
-            Span::styled(title, Style::new().fg(ACC2).add_modifier(Modifier::BOLD)),
-            Span::styled(" ⟧", Style::new().fg(ACC)),
+            Span::styled("◢ ", Style::new().fg(ACC)),
+            Span::styled(title, bold(ACC2)),
+            Span::raw(" "),
         ]))
 }
 
 // ── drawing ──────────────────────────────────────────────────────────────────────────────
 
 pub fn draw(f: &mut Frame, app: &mut App) {
-    let [head, body, log, foot] = Layout::vertical([
-        Constraint::Length(4),
+    let log_h = if app.show_log { 8 } else { 0 };
+    let graphs_h = if f.area().height >= 34 { 11 } else { 0 };
+    let [head, graphs, body, log, foot] = Layout::vertical([
+        Constraint::Length(6),
+        Constraint::Length(graphs_h),
         Constraint::Min(6),
-        Constraint::Length(10),
+        Constraint::Length(log_h),
         Constraint::Length(1),
     ])
     .areas(f.area());
     draw_header(f, app, head);
+    if graphs_h > 0 {
+        draw_graphs(f, app, graphs);
+    }
     draw_table(f, app, body);
-    draw_log(f, app, log);
+    if app.show_log {
+        draw_log(f, app, log);
+    }
     draw_footer(f, app, foot);
     if app.detail {
         draw_detail(f, app);
@@ -548,6 +719,72 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 }
 
 fn draw_header(f: &mut Frame, app: &App, area: Rect) {
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(ACC));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let active = app
+        .sessions
+        .iter()
+        .filter(|s| s.root.status.live() || s.root.status == Status::Idle)
+        .count();
+    let running: usize = app.sessions.iter().map(Session::running_subagents).sum();
+    let waiting = app
+        .sessions
+        .iter()
+        .flat_map(|s| s.root.walk())
+        .filter(|a| a.status == Status::Waiting)
+        .count();
+    let mut tiles: Vec<(&str, String, Style)> = vec![
+        ("SESSIONS", active.to_string(), bold(ACC)),
+        ("SUBAGENTS ▶", running.to_string(), bold(Color::Green)),
+        (
+            if waiting > 0 {
+                "⚠ WAITING"
+            } else {
+                "WAITING"
+            },
+            waiting.to_string(),
+            if waiting > 0 {
+                bold(Color::Yellow)
+            } else {
+                dim()
+            },
+        ),
+        ("TOKENS · 1H", compact(app.tok_hour), bold(ACC2)),
+        ("TOKENS · TODAY", compact(app.tok_today), bold(ACC2)),
+    ];
+    if let Some(c) = app.cost_today {
+        tiles.push(("EST. $ TODAY", format!("{c:.0}"), bold(Color::Green)));
+    }
+    let tile_w: Vec<u16> = tiles
+        .iter()
+        .map(|(l, v, _)| {
+            let digits: u16 = v
+                .chars()
+                .map(|c| glyph3(c)[0].chars().count() as u16 + 1)
+                .sum();
+            digits.max(l.chars().count() as u16) + 3
+        })
+        .collect();
+    let logo_w = 38u16;
+    let mut cons = vec![Constraint::Length(logo_w)];
+    // drop tiles from the right until they fit
+    let mut used = logo_w;
+    let mut n = 0;
+    for w in &tile_w {
+        if used + w > inner.width {
+            break;
+        }
+        used += w;
+        n += 1;
+    }
+    cons.extend(tile_w[..n].iter().map(|w| Constraint::Length(*w)));
+    cons.push(Constraint::Fill(1));
+    let cols = Layout::horizontal(cons).split(inner);
+
     let live = if app.paused {
         Span::styled(
             " ❚❚ PAUSED ",
@@ -565,166 +802,299 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         )
     };
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(ACC))
-        .title(Line::from(vec![
-            Span::styled("◢◤ ", Style::new().fg(ACC2)),
+    let logo = vec![
+        Line::from(vec![
             Span::styled(
-                "A G E N T D A S H",
-                Style::new().fg(ACC).add_modifier(Modifier::BOLD),
+                &LOGO[0][..LOGO[0].char_indices().nth(20).map_or(0, |x| x.0)],
+                bold(ACC),
             ),
-            Span::styled(" ◥◣", Style::new().fg(ACC2)),
-            Span::styled("  claude code agent telemetry ", dim()),
-        ]))
-        .title(
-            Line::from(vec![
-                Span::styled(
-                    format!(" {} ", clock(app.now)),
-                    Style::new().fg(ACC).add_modifier(Modifier::BOLD),
-                ),
-                live,
-                Span::raw(" "),
-            ])
-            .right_aligned(),
+            Span::styled(
+                &LOGO[0][LOGO[0].char_indices().nth(20).map_or(0, |x| x.0)..],
+                bold(ACC2),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                &LOGO[1][..LOGO[1].char_indices().nth(20).map_or(0, |x| x.0)],
+                bold(ACC),
+            ),
+            Span::styled(
+                &LOGO[1][LOGO[1].char_indices().nth(20).map_or(0, |x| x.0)..],
+                bold(ACC2),
+            ),
+        ]),
+        Line::from(Span::styled("claude code · agent telemetry", dim())),
+        Line::from(vec![
+            live,
+            Span::styled(format!(" {}", clock(app.now)), bold(ACC)),
+        ]),
+    ];
+    f.render_widget(Paragraph::new(logo), cols[0].inner(Margin::new(1, 0)));
+    for (i, (label, v, style)) in tiles.into_iter().take(n).enumerate() {
+        let mut lines = vec![Line::from(Span::styled(label, dim()))];
+        lines.extend(big(&v, style));
+        let area = cols[i + 1];
+        f.render_widget(
+            Paragraph::new(lines).block(
+                Block::new()
+                    .borders(ratatui::widgets::Borders::LEFT)
+                    .border_style(dim()),
+            ),
+            area,
         );
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-    let spark_w = inner.width.saturating_sub(84).min(68);
-    let [stats, spark] =
-        Layout::horizontal([Constraint::Fill(1), Constraint::Length(spark_w)]).areas(inner);
+    }
+}
 
-    let active = app
+fn draw_graphs(f: &mut Frame, app: &App, area: Rect) {
+    let narrow = area.width < 150;
+    let [flow, fleet, ctx] = Layout::horizontal([
+        Constraint::Fill(1),
+        Constraint::Length(if narrow { 32 } else { 36 }),
+        Constraint::Length(if narrow { 30 } else { 40 }),
+    ])
+    .areas(area);
+
+    // ── token flow: one braille line per session ──
+    let names: HashMap<&str, &str> = app
         .sessions
         .iter()
-        .filter(|s| s.root.status.live() || s.root.status == Status::Idle)
-        .count();
-    let running: usize = app.sessions.iter().map(Session::running_subagents).sum();
-    let waiting = app
+        .map(|s| (s.id.as_str(), project(&s.cwd)))
+        .collect();
+    let top: Vec<&(String, Vec<u64>)> = app.series.iter().take(4).collect();
+    let data: Vec<Vec<(f64, f64)>> = top
+        .iter()
+        .map(|(_, v)| {
+            v.iter()
+                .enumerate()
+                .map(|(i, &y)| (i as f64 - 59.0, y as f64))
+                .collect()
+        })
+        .collect();
+    let ymax = app
+        .series
+        .iter()
+        .flat_map(|(_, v)| v.iter().copied())
+        .max()
+        .unwrap_or(0);
+    let block = panel("TOKEN FLOW")
+        .title(Line::from(Span::styled(" tok/min · last 60 min ", dim())).right_aligned());
+    if ymax == 0 {
+        f.render_widget(
+            Paragraph::new(vec![
+                Line::raw(""),
+                Line::raw(""),
+                Line::from(Span::styled(
+                    "· · ·  no tokens in the last hour  · · ·",
+                    dim(),
+                )),
+            ])
+            .alignment(Alignment::Center)
+            .block(block),
+            flow,
+        );
+    } else {
+        let datasets: Vec<Dataset> = top
+            .iter()
+            .zip(&data)
+            .map(|((sid, _), d)| {
+                Dataset::default()
+                    .name(names.get(sid.as_str()).copied().unwrap_or("?").to_string())
+                    .marker(symbols::Marker::Braille)
+                    .graph_type(GraphType::Line)
+                    .style(Style::new().fg(scolor(sid)))
+                    .data(d)
+            })
+            .collect();
+        let chart = Chart::new(datasets)
+            .block(block)
+            .legend_position(Some(LegendPosition::TopLeft))
+            .hidden_legend_constraints((Constraint::Percentage(60), Constraint::Percentage(60)))
+            .x_axis(
+                Axis::default()
+                    .bounds([-59.0, 0.0])
+                    .style(dim())
+                    .labels(["-60m", "-30m", "now"]),
+            )
+            .y_axis(
+                Axis::default()
+                    .bounds([0.0, ymax as f64 * 1.1])
+                    .style(dim())
+                    .labels(["0".to_string(), human(ymax / 2), human(ymax)]),
+            );
+        f.render_widget(chart, flow);
+    }
+
+    // ── fleet: agents by status ──
+    let all: Vec<&Agent> = app
         .sessions
         .iter()
+        .filter(|s| app.show_all || !matches!(s.root.status, Status::Ended | Status::Stale))
         .flat_map(|s| s.root.walk())
-        .filter(|a| a.status == Status::Waiting)
-        .count();
-    let k = |t: &'static str| Span::styled(t, Style::new().fg(ACC).add_modifier(Modifier::BOLD));
-    let v = |t: String| Span::styled(t, Style::new().add_modifier(Modifier::BOLD));
-    let sep = || Span::styled("  │  ", dim());
-    let cost = app
-        .cost_today
-        .map_or_else(|| "— (no prices)".into(), |c| format!("${c:.2}"));
-    let l1 = Line::from(vec![
-        k("⬢ SESSIONS "),
-        v(active.to_string()),
-        Span::styled(" active", dim()),
-        sep(),
-        k("⬡ SUBAGENTS "),
-        v(running.to_string()),
-        Span::styled(" running", dim()),
-        sep(),
-        k("⚠ WAITING "),
-        Span::styled(
-            waiting.to_string(),
-            if waiting > 0 {
+        .filter(|a| a.kind != Kind::Internal)
+        .collect();
+    let count = |st: Status| all.iter().filter(|a| a.status == st).count() as u64;
+    let bars: Vec<Bar> = [
+        (Status::Running, "RUN"),
+        (Status::Waiting, "WAIT"),
+        (Status::Idle, "IDLE"),
+        (Status::Done, "DONE"),
+        (Status::Failed, "FAIL"),
+    ]
+    .into_iter()
+    .map(|(st, l)| {
+        let c = status_color(st);
+        Bar::default()
+            .value(count(st))
+            .label(Line::from(l))
+            .style(Style::new().fg(c))
+            .value_style(
                 Style::new()
                     .fg(Color::Black)
-                    .bg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::new().add_modifier(Modifier::BOLD)
-            },
-        ),
-    ]);
-    let l2 = Line::from(vec![
-        k("↯ TOKENS "),
-        Span::styled("1h ", dim()),
-        v(human(app.tok_hour)),
-        Span::styled("  today ", dim()),
-        v(human(app.tok_today)),
-        sep(),
-        k("¤ EST. COST "),
-        Span::styled("today ", dim()),
-        v(cost),
-    ]);
-    f.render_widget(Paragraph::new(vec![l1, l2]), stats);
-    if spark_w < 16 {
-        return;
+                    .bg(c)
+                    .add_modifier(Modifier::BOLD),
+            )
+    })
+    .collect();
+    f.render_widget(
+        BarChart::default()
+            .block(panel("FLEET"))
+            .data(BarGroup::default().bars(&bars))
+            .bar_width(if narrow { 4 } else { 5 })
+            .bar_gap(if narrow { 2 } else { 1 })
+            .label_style(dim()),
+        fleet,
+    );
+
+    // ── context per live session ──
+    let block = panel("CONTEXT");
+    let inner = block.inner(ctx);
+    f.render_widget(block, ctx);
+    let live: Vec<&Session> = app
+        .sessions
+        .iter()
+        .filter(|s| !matches!(s.root.status, Status::Ended | Status::Stale))
+        .take(inner.height as usize / 2)
+        .collect();
+    let window = app.cfg.context_window.max(1);
+    for (i, s) in live.iter().enumerate() {
+        let r = (s.root.totals.context as f64 / window as f64).min(1.0);
+        let color = match (r * 100.0) as u64 {
+            0..=59 => Color::Green,
+            60..=84 => Color::Yellow,
+            _ => Color::Red,
+        };
+        let y = inner.y + i as u16 * 2;
+        let label = Line::from(vec![
+            Span::styled("● ", Style::new().fg(scolor(&s.id))),
+            Span::styled(
+                format!(
+                    "{:<w$.w$}",
+                    project(&s.cwd),
+                    w = (inner.width as usize).saturating_sub(16).min(18)
+                ),
+                Style::new().add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!("{:>4.0}%", r * 100.0), Style::new().fg(color)),
+            Span::styled(format!("  {}", human(s.root.totals.context)), dim()),
+        ]);
+        f.render_widget(Paragraph::new(label), Rect::new(inner.x, y, inner.width, 1));
+        f.render_widget(
+            LineGauge::default()
+                .ratio(r)
+                .label("")
+                .filled_style(Style::new().fg(color))
+                .unfilled_style(dim())
+                .filled_symbol("━")
+                .unfilled_symbol("─"),
+            Rect::new(inner.x + 2, y + 1, inner.width.saturating_sub(3), 1),
+        );
     }
-    let [label, bars] =
-        Layout::horizontal([Constraint::Length(8), Constraint::Fill(1)]).areas(spark);
-    f.render_widget(
-        Paragraph::new(vec![
-            Line::from(Span::styled("tok/min", Style::new().fg(ACC2))),
-            Line::from(Span::styled("60m ▸", dim())),
-        ]),
-        label,
-    );
-    f.render_widget(
-        Sparkline::default()
-            .data(app.spark[app.spark.len().saturating_sub(bars.width as usize)..].to_vec())
-            .style(Style::new().fg(ACC2))
-            .absent_value_symbol(symbols::shade::LIGHT.chars().next().unwrap_or('·'))
-            .absent_value_style(dim()),
-        bars,
-    );
+    if live.is_empty() {
+        f.render_widget(
+            Paragraph::new(Span::styled("no live sessions", dim())).alignment(Alignment::Center),
+            inner,
+        );
+    }
+}
+
+fn lane(app: &App, r: &Row, w: usize) -> Line<'static> {
+    const LEVELS: [char; 4] = ['▂', '▄', '▆', '█'];
+    let a = &r.agent;
+    let color = if r.master {
+        scolor(&app.sessions[r.session].id)
+    } else {
+        ACC2
+    };
+    let counts = app.activity.get(&r.key).copied().unwrap_or([0; LANE]);
+    let start = app.now - LANE as i64 * BUCKET_MS;
+    let end = match a.status {
+        Status::Stale => a.last,
+        _ => a.ended.unwrap_or(app.now),
+    };
+    let waiting = (a.status == Status::Waiting)
+        .then(|| app.wait_since.get(&r.key).copied())
+        .flatten();
+    let spans: Vec<Span> = (LANE - w.min(LANE)..LANE)
+        .map(|i| {
+            let b0 = start + i as i64 * BUCKET_MS;
+            let b1 = b0 + BUCKET_MS;
+            let alive = a.started < b1 && end >= b0;
+            if let Some(w) = waiting {
+                if b1 > w && alive {
+                    return Span::styled("▒", Style::new().fg(Color::Yellow));
+                }
+            }
+            match counts[i] {
+                0 if alive => Span::styled("·", Style::new().fg(color).add_modifier(Modifier::DIM)),
+                0 => Span::raw(" "),
+                c => Span::styled(
+                    LEVELS[(c as usize - 1).min(3)].to_string(),
+                    Style::new().fg(color),
+                ),
+            }
+        })
+        .collect();
+    Line::from(spans)
 }
 
 fn draw_table(f: &mut Frame, app: &mut App, area: Rect) {
-    let wide = area.width >= 150;
-    let mut heads = vec!["AGENT", "STATUS", "MODEL", "DOING NOW", "TOOLS", "ELAPSED"];
-    if wide {
-        heads.extend(["IN", "OUT", "CACHE R", "CACHE W"]);
-    }
-    heads.extend(["TOTAL", "CONTEXT", "EST.$"]);
-    let numeric = |h: &str| !matches!(h, "AGENT" | "STATUS" | "MODEL" | "DOING NOW");
-    let header = TRow::new(heads.iter().map(|h| {
-        let l = Line::from(*h);
-        Cell::from(if numeric(h) { l.right_aligned() } else { l })
-    }))
-    .style(Style::new().fg(ACC).add_modifier(Modifier::BOLD))
-    .bottom_margin(0);
-
+    let max_tok = app.rows.iter().map(|r| r.totals.total()).max().unwrap_or(0);
+    let narrow = area.width < 150;
+    let bar_w = if narrow { 6 } else { 10 };
+    let lane_w = if narrow { 18 } else { LANE };
     let rows: Vec<TRow> = app
         .rows
         .iter()
         .map(|r| {
             let a = &r.agent;
             let s = &app.sessions[r.session];
+            let sc = scolor(&s.id);
             let mut name = vec![Span::styled(
                 r.prefix.clone(),
-                Style::new().fg(ACC).add_modifier(Modifier::DIM),
+                Style::new().fg(sc).add_modifier(Modifier::DIM),
             )];
             if r.master {
-                name.push(Span::styled("◆ ", Style::new().fg(ACC)));
-                name.push(Span::styled(
-                    project(&s.cwd).to_string(),
-                    Style::new().fg(ACC).add_modifier(Modifier::BOLD),
-                ));
-                name.push(Span::styled(format!(" {}", short(&s.id)), dim()));
+                name.push(Span::styled("◆ ", Style::new().fg(sc)));
+                name.push(Span::styled(project(&s.cwd).to_string(), bold(sc)));
                 if app.blocked.contains(&s.id) {
-                    name.push(Span::styled(
-                        " ⊘spawn",
-                        Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
-                    ));
+                    name.push(Span::styled(" ⊘", bold(Color::Red)));
                 }
             } else if a.kind == Kind::Internal {
                 name.push(Span::styled("◌ internal", dim()));
             } else {
-                name.push(Span::styled("◇ ", Style::new().fg(ACC2)));
                 name.push(Span::styled(
-                    a.agent_type.clone(),
-                    Style::new().fg(ACC2).add_modifier(Modifier::BOLD),
+                    if a.background { "⧗ " } else { "◇ " },
+                    Style::new().fg(ACC2),
                 ));
-                if a.background {
-                    name.push(Span::styled(" ⧗bg", dim()));
-                }
-                name.push(Span::raw(format!(" {}", a.description)));
+                name.push(Span::styled(a.description.clone(), Style::new()));
+                name.push(Span::styled(
+                    format!(" {}", a.agent_type),
+                    Style::new().fg(ACC2).add_modifier(Modifier::DIM),
+                ));
             }
             let mut status = vec![pill(a.status)];
             if r.master && r.running > 0 {
-                status.push(Span::styled(
-                    format!(" +{}", r.running),
-                    Style::new().fg(Color::Green).add_modifier(Modifier::BOLD),
-                ));
+                status.push(Span::styled(format!(" +{}", r.running), bold(Color::Green)));
             }
             let rel = a.doing.replace(&format!("{}/", s.cwd), "");
             let doing = if a.doing.is_empty() {
@@ -732,101 +1102,85 @@ fn draw_table(f: &mut Frame, app: &mut App, area: Rect) {
                     if a.status == Status::Running {
                         "thinking…"
                     } else {
-                        "—"
+                        ""
                     },
                     dim(),
                 )
             } else if a.status == Status::Waiting {
+                Span::styled(rel, bold(Color::Yellow))
+            } else {
+                Span::styled(rel, dim())
+            };
+            let t = r.totals.total();
+            let tokens = Line::from(vec![
                 Span::styled(
-                    rel,
-                    Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
-                )
-            } else {
-                Span::raw(rel)
-            };
-            let t = &r.totals;
-            let model = if t.model.is_empty() {
-                s.model.clone()
-            } else {
-                t.model.clone()
-            };
-            let mut cells = vec![
+                    hbar(t, max_tok, bar_w),
+                    Style::new().fg(if r.master { sc } else { ACC2 }),
+                ),
+                Span::styled(
+                    format!("{:>7}", if t == 0 { "·".into() } else { human(t) }),
+                    Style::new().add_modifier(Modifier::BOLD),
+                ),
+            ]);
+            let el = elapsed(
+                a.ended.unwrap_or(if a.status == Status::Stale {
+                    a.last
+                } else {
+                    app.now
+                }) - a.started,
+            );
+            let mut row = TRow::new(vec![
                 Cell::from(Line::from(name)),
                 Cell::from(Line::from(status)),
-                Cell::from(Span::styled(model_short(&model), dim())),
+                Cell::from(lane(app, r, lane_w)),
+                Cell::from(tokens),
+                Cell::from(ctx_gauge(a.totals.context, app.cfg.context_window)),
+                Cell::from(Line::from(Span::styled(el, dim())).right_aligned()),
                 Cell::from(doing),
-                num(a.tools.max(a.totals.tools)),
-                Cell::from(
-                    Line::from(elapsed(
-                        a.ended.unwrap_or(if a.status == Status::Stale {
-                            a.last
-                        } else {
-                            app.now
-                        }) - a.started,
-                    ))
-                    .right_aligned(),
-                ),
-            ];
-            if wide {
-                cells.extend([
-                    num(t.input),
-                    num(t.output),
-                    num(t.cache_read),
-                    num(t.cache_write),
-                ]);
-            }
-            cells.push(Cell::from(
-                Line::from(Span::styled(
-                    if t.total() == 0 {
-                        "—".into()
-                    } else {
-                        human(t.total())
-                    },
-                    Style::new().add_modifier(Modifier::BOLD),
-                ))
-                .right_aligned(),
-            ));
-            cells.push(Cell::from(ctx_bar(
-                a.totals.context,
-                app.cfg.context_window,
-            )));
-            cells.push(Cell::from(
-                Line::from(r.cost.map_or_else(|| "—".into(), |c| format!("${c:.2}")))
-                    .right_aligned(),
-            ));
-            let mut row = TRow::new(cells);
-            if r.master {
-                row = row.style(Style::new().add_modifier(Modifier::BOLD));
-            }
+            ]);
             if matches!(a.status, Status::Ended | Status::Stale) {
                 row = row.style(dim());
             }
             row
         })
         .collect();
-
-    let mut widths = vec![
-        Constraint::Fill(3),
+    let header = TRow::new(vec![
+        Cell::from("AGENT"),
+        Cell::from("STATUS"),
+        Cell::from(Line::from(vec![
+            Span::raw("ACTIVITY "),
+            Span::styled(if narrow { "‹6m" } else { "‹10m" }, dim()),
+        ])),
+        Cell::from(Line::from("TOKENS").right_aligned()),
+        Cell::from(Line::from("CONTEXT").right_aligned()),
+        Cell::from(Line::from("⏱").right_aligned()),
+        Cell::from("NOW"),
+    ])
+    .style(bold(ACC));
+    let name_w = app
+        .rows
+        .iter()
+        .map(|r| {
+            let s = &app.sessions[r.session];
+            let n = if r.master {
+                project(&s.cwd).chars().count() + 4
+            } else {
+                r.agent.description.chars().count() + r.agent.agent_type.chars().count() + 3
+            };
+            r.prefix.chars().count() + n
+        })
+        .max()
+        .unwrap_or(20)
+        .clamp(20, 52) as u16;
+    let widths = [
+        Constraint::Length(name_w),
         Constraint::Length(11),
-        Constraint::Length(10),
+        Constraint::Length(lane_w as u16),
+        Constraint::Length(bar_w as u16 + 7),
+        Constraint::Length(9),
+        Constraint::Length(6),
         Constraint::Fill(2),
-        Constraint::Length(5),
-        Constraint::Length(7),
     ];
-    if wide {
-        widths.extend([
-            Constraint::Length(6),
-            Constraint::Length(6),
-            Constraint::Length(7),
-            Constraint::Length(7),
-        ]);
-    }
-    widths.extend([
-        Constraint::Length(7),
-        Constraint::Length(11),
-        Constraint::Length(7),
-    ]);
-
     let shown = app.rows.iter().filter(|r| r.master).count();
     let hidden = app.sessions.len() - shown;
     let right = format!(
@@ -848,23 +1202,19 @@ fn draw_table(f: &mut Frame, app: &mut App, area: Rect) {
         .header(header)
         .block(block)
         .column_spacing(1)
-        .row_highlight_style(Style::new().bg(Color::DarkGray).fg(Color::White))
-        .highlight_symbol(Span::styled(
-            "▌",
-            Style::new().fg(ACC2).add_modifier(Modifier::BOLD),
-        ))
+        .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED))
+        .highlight_symbol(Span::styled("▌", bold(ACC2)))
         .highlight_spacing(ratatui::widgets::HighlightSpacing::Always);
     f.render_stateful_widget(table, area, &mut app.table);
     if empty {
         let msg = if app.conn.is_none() {
-            "no data yet · run `agentdash install`, then start Claude Code (or try `agentdash simulate`)"
+            "◌  no data yet · `agentdash install`, then start Claude Code · or try `agentdash simulate`"
         } else {
-            "no active sessions · press s to show ended/stale, / to change the filter"
+            "◌  no active sessions · s shows ended/stale · / changes the filter"
         };
-        let inner = area.inner(Margin::new(2, 3));
         f.render_widget(
             Paragraph::new(Span::styled(msg, dim())).alignment(Alignment::Center),
-            inner,
+            area.inner(Margin::new(2, 3)),
         );
     }
 }
@@ -900,21 +1250,17 @@ fn log_kind_ok(kind: &str, e: &Event) -> bool {
 fn glyph(e: &Event) -> (&'static str, Style) {
     let c = |c: Color| Style::new().fg(c);
     if e.extra.get("blocked").is_some() {
-        return ("⊘", c(Color::Red).add_modifier(Modifier::BOLD));
+        return ("⊘", bold(Color::Red));
     }
     match e.event.as_str() {
         "PreToolUse" => ("▸", c(ACC)),
         "PostToolUse" => ("✓", c(Color::Green)),
-        "PostToolUseFailure" | "StopFailure" | "PermissionDenied" => {
-            ("✖", c(Color::Red).add_modifier(Modifier::BOLD))
-        }
-        "PermissionRequest" | "Notification" => {
-            ("⚠", c(Color::Yellow).add_modifier(Modifier::BOLD))
-        }
-        "SubagentStart" => ("⇢", c(ACC2).add_modifier(Modifier::BOLD)),
+        "PostToolUseFailure" | "StopFailure" | "PermissionDenied" => ("✖", bold(Color::Red)),
+        "PermissionRequest" | "Notification" => ("⚠", bold(Color::Yellow)),
+        "SubagentStart" => ("⇢", bold(ACC2)),
         "SubagentStop" => ("⇠", c(ACC2)),
         "PreCompact" | "PostCompact" => ("⟳", c(ACC2)),
-        "SessionStart" => ("◆", c(ACC).add_modifier(Modifier::BOLD)),
+        "SessionStart" => ("◆", bold(ACC)),
         "SessionEnd" => ("■", dim()),
         "UserPromptSubmit" => ("✎", Style::new().add_modifier(Modifier::BOLD)),
         "Stop" => ("◌", c(Color::Blue)),
@@ -932,10 +1278,9 @@ fn event_text(e: &Event) -> String {
                 ns.iter()
                     .map(|n| {
                         format!(
-                            "task {} {} ({} tok final ctx)",
+                            "task {} {}",
                             short(n["task_id"].as_str().unwrap_or("?")),
-                            n["status"].as_str().unwrap_or("?"),
-                            n["subagent_tokens"].as_u64().map_or("?".into(), human)
+                            n["status"].as_str().unwrap_or("?")
                         )
                     })
                     .collect::<Vec<_>>()
@@ -951,11 +1296,14 @@ fn event_text(e: &Event) -> String {
             e.tool.as_deref().unwrap_or(""),
             e.extra["error"].as_str().unwrap_or("")
         ),
-        "Notification" => format!(
-            "{} {}",
-            e.label.as_deref().unwrap_or(""),
-            e.extra["message"].as_str().unwrap_or("")
-        ),
+        "Notification" => e.extra["message"].as_str().unwrap_or("").to_string(),
+        "SubagentStart" => "started".into(),
+        "SubagentStop" => "finished".into(),
+        "Stop" => "turn done".into(),
+        "SessionStart" => format!("session {}", e.label.as_deref().unwrap_or("start")),
+        "SessionEnd" => format!("session ended ({})", e.label.as_deref().unwrap_or("?")),
+        "PreCompact" => "compacting…".into(),
+        "PostCompact" => "compacted".into(),
         _ => {
             let t = e.tool.as_deref().unwrap_or("");
             let l = e.label.as_deref().unwrap_or("");
@@ -967,15 +1315,15 @@ fn event_text(e: &Event) -> String {
 fn draw_log(f: &mut Frame, app: &App, area: Rect) {
     let kind = LOG_KINDS[app.log_kind];
     let sel = app.selected_session().map(|s| s.id.clone());
-    let projects: HashMap<&str, &str> = app
-        .sessions
-        .iter()
-        .map(|s| (s.id.as_str(), project(&s.cwd)))
-        .collect();
     let cwds: HashMap<&str, String> = app
         .sessions
         .iter()
         .map(|s| (s.id.as_str(), format!("{}/", s.cwd)))
+        .collect();
+    let projects: HashMap<&str, &str> = app
+        .sessions
+        .iter()
+        .map(|s| (s.id.as_str(), project(&s.cwd)))
         .collect();
     let fl = app.filter.to_lowercase();
     let h = area.height.saturating_sub(2) as usize;
@@ -983,6 +1331,7 @@ fn draw_log(f: &mut Frame, app: &App, area: Rect) {
         .events
         .iter()
         .rev()
+        .filter(|e| e.event != "PostToolUse" || kind != "all") // ✓ lines halve the signal
         .filter(|e| log_kind_ok(kind, e))
         .filter(|e| !app.log_session_only || Some(&e.session_id) == sel.as_ref())
         .filter(|e| {
@@ -991,46 +1340,39 @@ fn draw_log(f: &mut Frame, app: &App, area: Rect) {
                 || projects
                     .get(e.session_id.as_str())
                     .is_some_and(|p| p.to_lowercase().contains(&fl))
-                || e.session_id.starts_with(&fl)
         })
         .take(h)
         .map(|e| {
             let (g, gs) = glyph(e);
             let who = match (&e.agent_id, e.agent_type.as_deref()) {
-                (Some(id), Some(t)) if !t.is_empty() => format!("{t}·{}", &id[..id.len().min(4)]),
-                (Some(_), _) => "internal".into(),
-                _ => "main".into(),
+                (Some(_), Some(t)) if !t.is_empty() => {
+                    Span::styled(format!("{t:<15.15} "), Style::new().fg(ACC2))
+                }
+                (Some(_), _) => Span::styled(format!("{:<15} ", "internal"), dim()),
+                _ => Span::styled(format!("{:<15} ", "main"), dim()),
             };
+            let text = cwds
+                .get(e.session_id.as_str())
+                .map_or_else(|| event_text(e), |c| event_text(e).replace(c.as_str(), ""));
             Line::from(vec![
                 Span::styled(format!("{} ", clock(e.ts)), dim()),
-                Span::styled(
-                    format!(
-                        "{:<16.16} ",
-                        projects.get(e.session_id.as_str()).copied().unwrap_or("?")
-                    ),
-                    Style::new().fg(ACC),
-                ),
+                Span::styled("● ", Style::new().fg(scolor(&e.session_id))),
                 Span::styled(format!("{g} "), gs),
-                Span::styled(format!("{:<18.18} ", e.event), gs),
-                Span::styled(format!("{who:<20.20} "), Style::new().fg(ACC2)),
-                Span::raw(
-                    cwds.get(e.session_id.as_str())
-                        .map_or_else(|| event_text(e), |c| event_text(e).replace(c.as_str(), "")),
-                ),
+                who,
+                Span::raw(text),
             ])
         })
         .collect();
     lines.reverse();
-    let right = format!(
-        " scope: {} (t) · kind: {} (f) ",
-        if app.log_session_only {
-            "selected session"
-        } else {
-            "all sessions"
-        },
-        kind
-    );
-    let block = panel("EVENT STREAM").title(Line::from(Span::styled(right, dim())).right_aligned());
+    let mut right = String::from(" ");
+    if app.log_session_only {
+        right += "selected session · ";
+    }
+    if kind != "all" {
+        right += &format!("{kind} · ");
+    }
+    right += "f kind · t scope · l hide ";
+    let block = panel("STREAM").title(Line::from(Span::styled(right, dim())).right_aligned());
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
 
@@ -1045,7 +1387,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw(format!(" {}", app.filter)),
-            Span::styled("█", Style::new().fg(ACC).add_modifier(Modifier::SLOW_BLINK)),
+            Span::styled("█", Style::new().fg(ACC)),
             Span::styled("   enter apply · esc clear", dim()),
         ]);
         f.render_widget(Paragraph::new(l), area);
@@ -1055,27 +1397,20 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         if app.now - at < 5_000 {
             let l = Line::from(vec![
                 Span::styled(" ◈ ", Style::new().fg(Color::Black).bg(ACC2)),
-                Span::styled(
-                    format!(" {msg}"),
-                    Style::new().fg(ACC2).add_modifier(Modifier::BOLD),
-                ),
+                Span::styled(format!(" {msg}"), bold(ACC2)),
             ]);
             f.render_widget(Paragraph::new(l), area);
             return;
         }
     }
     let keys = [
-        ("q", "quit"),
-        ("↑↓", "move"),
         ("⏎", "detail"),
         ("/", "filter"),
-        ("s", "ended/stale"),
-        ("f", "log kind"),
-        ("t", "log scope"),
-        ("p", "pause"),
-        ("e", "export"),
+        ("s", "all"),
         ("b", "block spawns"),
+        ("e", "export"),
         ("?", "help"),
+        ("q", "quit"),
     ];
     let mut spans = vec![];
     for (k, d) in keys {
@@ -1109,6 +1444,34 @@ fn kv(k: &str, v: impl Into<String>) -> Line<'static> {
     ])
 }
 
+/// Stacked composition bar: in, out, cache read, cache write.
+fn composition(t: &Totals, width: usize) -> Line<'static> {
+    let parts = [
+        (t.input, Color::Green, "in"),
+        (t.output, ACC2, "out"),
+        (t.cache_read, ACC, "cache r"),
+        (t.cache_write, Color::Blue, "cache w"),
+    ];
+    let total = t.total().max(1);
+    let mut spans = vec![Span::raw(format!("{:>16}", ""))];
+    let mut used = 0;
+    for (i, (v, c, _)) in parts.iter().enumerate() {
+        let mut w = (*v as f64 / total as f64 * width as f64).round() as usize;
+        if i == parts.len() - 1 {
+            w = width.saturating_sub(used);
+        }
+        let w = w.min(width - used);
+        used += w;
+        spans.push(Span::styled("█".repeat(w), Style::new().fg(*c)));
+    }
+    spans.push(Span::raw("  "));
+    for (v, c, l) in parts {
+        spans.push(Span::styled("■ ", Style::new().fg(c)));
+        spans.push(Span::styled(format!("{l} {}  ", human(v)), dim()));
+    }
+    Line::from(spans)
+}
+
 fn draw_detail(f: &mut Frame, app: &App) {
     let Some(r) = app.selected_row() else {
         return;
@@ -1122,10 +1485,61 @@ fn draw_detail(f: &mut Frame, app: &App) {
         format!("◇ {} · {}", a.agent_type, a.description)
     };
     l.push(Line::from(vec![
-        Span::styled(head, Style::new().fg(ACC2).add_modifier(Modifier::BOLD)),
+        Span::styled(head, bold(ACC2)),
         Span::raw("  "),
         pill(a.status),
     ]));
+    l.push(Line::raw(""));
+    let t = &r.totals;
+    l.push(composition(t, 40));
+    l.push(kv(
+        "total",
+        format!(
+            "{}   {} API turns · {} tool calls · {} compactions · est. {}",
+            human(t.total()),
+            t.turns,
+            t.tools,
+            t.compactions,
+            r.cost
+                .map_or_else(|| "— (no prices)".into(), |c| format!("${c:.4}"))
+        ),
+    ));
+    let window = app.cfg.context_window.max(1);
+    let pct = a.totals.context * 100 / window;
+    l.push(Line::from(vec![
+        Span::styled(format!("{:>14}  ", "context now"), Style::new().fg(ACC)),
+        Span::styled(
+            hbar(a.totals.context, window, 40),
+            Style::new().fg(if pct < 60 {
+                Color::Green
+            } else if pct < 85 {
+                Color::Yellow
+            } else {
+                Color::Red
+            }),
+        ),
+        Span::raw(format!("  {pct}% of {}", human(window))),
+    ]));
+    if r.master {
+        let own = &s.root.totals;
+        l.push(kv(
+            "main / subs",
+            format!(
+                "{} main · {} subagents",
+                human(own.total()),
+                human(t.total().saturating_sub(own.total()))
+            ),
+        ));
+    } else if let Some(rep) = a.reported.tokens {
+        l.push(kv(
+            "reported",
+            format!(
+                "{} (task-notification: final-turn context) vs {} cumulative from transcript",
+                human(rep),
+                human(t.total())
+            ),
+        ));
+    }
     l.push(Line::raw(""));
     l.push(kv("session", s.id.clone()));
     if !r.master {
@@ -1142,24 +1556,16 @@ fn draw_detail(f: &mut Frame, app: &App) {
                 a.linked_by
             },
         ));
-        l.push(kv(
-            "mode",
-            if a.background {
-                "background (run_in_background)"
-            } else {
-                "async (all Agent calls are async in 2.1.335)"
-            },
-        ));
     }
-    l.push(kv("cwd", s.cwd.clone()));
     l.push(kv(
         "model",
-        if r.totals.model.is_empty() {
+        if t.model.is_empty() {
             s.model.clone()
         } else {
-            r.totals.model.clone()
+            t.model.clone()
         },
     ));
+    l.push(kv("cwd", s.cwd.clone()));
     l.push(kv(
         "transcript",
         a.transcript.clone().unwrap_or_else(|| "—".into()),
@@ -1170,89 +1576,14 @@ fn draw_detail(f: &mut Frame, app: &App) {
     if app.blocked.contains(&s.id) {
         l.push(kv(
             "spawn control",
-            "⊘ new subagents blocked from dashboard",
+            "⊘ new subagents blocked from dashboard (b)",
         ));
     }
     if a.blocked_spawns > 0 {
         l.push(kv("blocked spawns", a.blocked_spawns.to_string()));
     }
     l.push(Line::raw(""));
-    let t = &r.totals;
-    l.push(Line::from(Span::styled(
-        if r.master {
-            "  TOKENS · whole session (main + all subagent transcripts)"
-        } else {
-            "  TOKENS · this agent's transcript"
-        },
-        Style::new().fg(ACC2).add_modifier(Modifier::BOLD),
-    )));
-    l.push(kv(
-        "in / out",
-        format!("{} / {}", human(t.input), human(t.output)),
-    ));
-    l.push(kv(
-        "cache r / w",
-        format!("{} / {}", human(t.cache_read), human(t.cache_write)),
-    ));
-    l.push(kv(
-        "total",
-        format!(
-            "{}   ({} API turns, {} tool calls, {} compactions)",
-            human(t.total()),
-            t.turns,
-            t.tools,
-            t.compactions
-        ),
-    ));
-    l.push(kv(
-        "context now",
-        format!(
-            "{} of {} ({}%)",
-            human(a.totals.context),
-            human(app.cfg.context_window),
-            a.totals.context * 100 / app.cfg.context_window.max(1)
-        ),
-    ));
-    l.push(kv(
-        "est. cost",
-        r.cost.map_or_else(
-            || "— (add prices in config.toml)".into(),
-            |c| format!("${c:.4} (estimate from your price table)"),
-        ),
-    ));
-    if r.master {
-        let own = &s.root.totals;
-        l.push(kv(
-            "main only",
-            format!(
-                "{} total · subagents {}",
-                human(own.total()),
-                human(t.total().saturating_sub(own.total()))
-            ),
-        ));
-    } else if let Some(rep) = a.reported.tokens {
-        let diff = if rep == t.total() {
-            "same".to_string()
-        } else {
-            "differs: Claude Code reports the final-turn context size, the transcript sum is cumulative".to_string()
-        };
-        l.push(kv(
-            "reported",
-            format!(
-                "{} tokens (task-notification) vs {} parsed · {diff}",
-                human(rep),
-                human(t.total())
-            ),
-        ));
-        if let (Some(tu), Some(d)) = (a.reported.tool_uses, a.reported.duration_ms) {
-            l.push(kv("", format!("{tu} tool uses · {}", elapsed(d as i64))));
-        }
-    }
-    l.push(Line::raw(""));
-    l.push(Line::from(Span::styled(
-        "  TIMELINE",
-        Style::new().fg(ACC2).add_modifier(Modifier::BOLD),
-    )));
+    l.push(Line::from(Span::styled("  ◢ TIMELINE", bold(ACC2))));
     let mine: Vec<&Event> = app
         .events
         .iter()
@@ -1266,14 +1597,15 @@ fn draw_detail(f: &mut Frame, app: &App) {
             }
         })
         .collect();
-    let area = popup(f.area(), 86, 84);
+    let area = popup(f.area(), 88, 86);
     let room = (area.height as usize).saturating_sub(l.len() + 2);
+    let cwd = format!("{}/", s.cwd);
     for e in mine.iter().skip(mine.len().saturating_sub(room)) {
         let (g, gs) = glyph(e);
         l.push(Line::from(vec![
             Span::styled(format!("{:>14}  ", clock(e.ts)), dim()),
             Span::styled(format!("{g} {:<18} ", e.event), gs),
-            Span::raw(event_text(e)),
+            Span::raw(event_text(e).replace(&cwd, "")),
         ]));
     }
     f.render_widget(Clear, area);
@@ -1286,22 +1618,20 @@ fn draw_detail(f: &mut Frame, app: &App) {
 }
 
 fn draw_help(f: &mut Frame) {
-    let area = popup(f.area(), 60, 70);
-    let mut l = vec![Line::from(Span::styled(
-        "  KEYS",
-        Style::new().fg(ACC2).add_modifier(Modifier::BOLD),
-    ))];
+    let area = popup(f.area(), 64, 84);
+    let h = |t: &'static str| Line::from(Span::styled(t, bold(ACC2)));
+    let mut l = vec![h("  ◢ KEYS")];
     for (k, d) in [
         ("q / esc", "quit (or close popup)"),
         ("↑ ↓ j k", "move · PgUp PgDn · g G top/bottom"),
-        ("enter", "details: ids, prompt, tokens, timeline"),
-        ("/", "filter sessions, agents and the event log"),
+        ("enter", "details: exact tokens, ids, prompt, timeline"),
+        ("/", "filter sessions, agents and the stream"),
         ("s", "show / hide ended and stale sessions"),
+        ("l", "show / hide the event stream"),
         (
-            "f",
-            "event log kind: all, tools, agents, waits, errors, lifecycle",
+            "f  t",
+            "stream kind (all, tools, agents, waits, errors, lifecycle) · scope",
         ),
-        ("t", "event log scope: all sessions / selected session"),
         ("p", "pause / resume refresh"),
         (
             "e",
@@ -1312,10 +1642,7 @@ fn draw_help(f: &mut Frame) {
         l.push(kv(k, d));
     }
     l.push(Line::raw(""));
-    l.push(Line::from(Span::styled(
-        "  STATUS",
-        Style::new().fg(ACC2).add_modifier(Modifier::BOLD),
-    )));
+    l.push(h("  ◢ STATUS"));
     for (st, d) in [
         (Status::Running, "working (tool call or thinking)"),
         (
@@ -1338,6 +1665,22 @@ fn draw_help(f: &mut Frame) {
             Span::raw(format!("  {d}")),
         ]));
     }
+    l.push(Line::raw(""));
+    l.push(h("  ◢ READING THE ROWS"));
+    l.push(kv(
+        "activity",
+        "last 10 min, 20 s per cell: · alive  ▂▄▆█ tool calls  ▒ waiting on you",
+    ));
+    l.push(kv(
+        "tokens",
+        "bar scaled to the busiest row; main row = whole session",
+    ));
+    l.push(kv("context", "▰ = 20% of context_window (config.toml)"));
+    l.push(kv("◇ ⧗", "subagent · background subagent"));
+    l.push(kv(
+        "stream",
+        "▸ tool  ✖ failed  ⚠ needs you  ⇢⇠ subagent start/stop  ⟳ compact  ✎ prompt",
+    ));
     f.render_widget(Clear, area);
     f.render_widget(Paragraph::new(l).block(panel("HELP")), area);
 }
