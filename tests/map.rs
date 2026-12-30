@@ -289,6 +289,50 @@ fn click_agent_and_talk() {
     assert_eq!(t.app.focus, Focus::List);
 }
 
+/// Opening something makes the map narrower. What ends up under the pointer was not pointed at.
+#[test]
+fn no_card_after_a_click() {
+    for x in (6..164).step_by(16) {
+        for y in [12, 20, 28] {
+            let mut t = sim(170, 50);
+            t.screen();
+            for k in [
+                MouseEventKind::Down(MouseButton::Left),
+                MouseEventKind::Up(MouseButton::Left),
+            ] {
+                t.mouse(k, x, y);
+                let out = t.screen();
+                assert!(!out.contains("click to talk to it"), "{x},{y}:\n{out}");
+                assert!(!out.contains("click for every call"), "{x},{y}:\n{out}");
+            }
+        }
+    }
+    // it is back as soon as you point at something
+    let mut t = sim(170, 50);
+    let (x, y) = at(&mut t, "Tests ");
+    t.click(1, 6);
+    has(&hover(&mut t, x + 1, y), &["click for every call"]);
+}
+
+/// Dragging along the timeline is about the time, not about the row under the pointer.
+#[test]
+fn dragging_dims_nothing() {
+    let mut t = sim(170, 50);
+    let ink = |t: &mut T| {
+        t.screen();
+        let b = t.term.backend().buffer();
+        let cells = (4..30).flat_map(|y| (0..170).map(move |x| (x, y)));
+        cells.map(|c| b[c].fg).collect::<Vec<_>>()
+    };
+    let (_, y) = lane(&mut t, "Run full test suite");
+    t.mouse(MouseEventKind::Down(MouseButton::Left), 150, y);
+    t.mouse(MouseEventKind::Drag(MouseButton::Left), 160, y);
+    let dragging = ink(&mut t);
+    t.mouse(MouseEventKind::Up(MouseButton::Left), 160, y);
+    t.mouse(MouseEventKind::Moved, 1, 6);
+    assert!(dragging == ink(&mut t), "the map is dimmed while dragging");
+}
+
 #[test]
 fn click_tool_then_call() {
     let mut t = sim(170, 50);

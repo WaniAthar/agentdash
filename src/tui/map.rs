@@ -113,6 +113,8 @@ struct Scene {
 #[derive(Default)]
 pub struct Map {
     pub(super) pointer: Option<Position>,
+    /// Clicked or dragged, and not moved since: what is under the pointer now was not chosen.
+    pub(super) still: bool,
     hover: Option<Hit>,
     /// The station whose list is open.
     pub panel: Option<usize>,
@@ -830,8 +832,7 @@ impl App {
     }
 
     pub(super) fn map_mouse(&mut self, m: MouseEvent, hit: Option<Hit>) {
-        self.map.pointer = Some(Position::new(m.column, m.row));
-        self.map.hover.clone_from(&hit);
+        self.map.hover = hit.clone().filter(|_| !self.map.still);
         let wheel = match m.kind {
             MouseEventKind::ScrollUp => -1,
             MouseEventKind::ScrollDown => 1,
@@ -1017,7 +1018,7 @@ pub(super) fn draw_map(f: &mut Frame, app: &mut App, body: Rect) {
     }
     // things move under a pointer that does not
     if let Some(p) = app.map.pointer {
-        app.map.hover = app.hit_at(p);
+        app.map.hover = app.hit_at(p).filter(|_| !app.map.still);
     }
     draw_card(f, app, body);
 }
@@ -1693,9 +1694,6 @@ fn draw_panel(f: &mut Frame, app: &mut App, station: usize, area: Rect) {
 /// The card for what the pointer is on, or for the agent picked with the keys.
 fn draw_card(f: &mut Frame, app: &App, area: Rect) {
     let Some(s) = &app.map.scene else { return };
-    if app.map.dragging {
-        return;
-    }
     let talking = app.focus == Focus::Chat;
     let what = app.map.hover.clone().or_else(|| {
         let k = app.selected.clone()?;

@@ -161,6 +161,7 @@ New facts since FINDINGS.md:
 | I8f | Agents finish | They leave the map and the timeline after a few seconds (failed ones after a minute and a half); `T`, going back in time and the list still have them; ↑↓ skip them on the map | `map::finished_agents_leave` |
 | I8c | A plugin fills the database with its own calls | Reading what is new stays instant | `db::news_is_cheap` |
 | I9 | Pointer over an agent, a tool, a session, a block, nothing | A card for it, or none | `map::hover_explains` |
+| I9b | A click or a drag moves the map under a pointer that stays where it is | No card and nothing dimmed until the pointer moves | `map::no_card_after_a_click`, `map::dragging_dims_nothing` |
 | I10 | Click an agent, type, enter | The message goes to that agent; esc closes the chat | `map::click_agent_and_talk` |
 | I11 | Click a tool, then a call in its list | Every call there; the map goes to that moment | `map::click_tool_then_call` |
 | I12 | Click "You" | What you asked and what came of it | `map::click_you` |

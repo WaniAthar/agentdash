@@ -6,7 +6,7 @@ Claude Code is a conversation, and a conversation is one column of text. The wor
 agent reads files, another runs the tests, a third has been waiting four minutes for you to
 say yes. agentdash shows all of it at once, and lets you step in.
 
-![20 agents working in parallel on the map](docs/screens/many.png)
+![A short recording: one agent becomes nine, then a chat, a command, going back in time and usage](docs/demo.gif)
 
 - [A tour](#a-tour)
 - [Install](#install)
@@ -17,7 +17,7 @@ say yes. agentdash shows all of it at once, and lets you step in.
 
 ## A tour
 
-All sessions in these pictures are made up.
+All sessions in the recording and the pictures are made up.
 
 ### One agent
 
@@ -30,8 +30,11 @@ doing. The line under the map says what everything is waiting for.
 ### Many agents in parallel
 
 Subagents appear around the main agent, up to 24 with their names and 56 in all. They leave a
-few seconds after they finish, so there is room for new ones. The timeline shows the ones at
-work, and `T` makes it bigger and brings the finished ones back.
+few seconds after they finish, so there is room for new ones.
+
+![20 agents working in parallel on the map](docs/screens/many.png)
+
+The timeline shows the ones at work, and `T` makes it bigger and brings the finished ones back.
 
 ![The bigger timeline with 20 agents](docs/screens/timeline.png)
 

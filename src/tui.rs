@@ -994,7 +994,13 @@ impl App {
         if let (true, Some(Hit::Command(i))) = (click, &hit) {
             return self.take_command(*i, " ");
         }
-        self.map.pointer = Some(Position::new(m.column, m.row));
+        let p = Some(Position::new(m.column, m.row));
+        self.map.still = match m.kind {
+            MouseEventKind::Moved => self.map.still && self.map.pointer == p,
+            MouseEventKind::Down(_) | MouseEventKind::Drag(_) | MouseEventKind::Up(_) => true,
+            _ => self.map.still,
+        };
+        self.map.pointer = p;
         if self.tab == Tab::Map {
             self.map_mouse(m, hit.clone());
         }
