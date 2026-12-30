@@ -2,7 +2,6 @@
 use agentdash::state::{self, Kind, Status};
 use agentdash::{db, hook};
 use serde_json::Value;
-use std::collections::HashMap;
 
 fn fixture() -> Vec<(i64, Value)> {
     let text = std::fs::read_to_string(concat!(
@@ -65,7 +64,7 @@ fn probe_session_normalizes_links_and_never_stores_bulk() {
     assert!(bash.label.as_deref().unwrap().starts_with("wc -l"));
 
     let end = fx.last().unwrap().0;
-    let s = &state::build(&evs, end, 15 * 60_000, &HashMap::new())[0];
+    let s = &state::build(&evs, end, 15 * 60_000, &state::Ext::default())[0];
     assert_eq!(s.root.status, Status::Idle); // after /compact
     let subs: Vec<_> = s.subagents().filter(|a| a.kind == Kind::Sub).collect();
     assert_eq!(subs.len(), 4);

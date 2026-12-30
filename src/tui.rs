@@ -1,41 +1,59 @@
-//! The dashboard. Reads the DB read-only, polls by last event id, tails transcripts.
-//! Visual first: big-digit tiles, a token-flow chart, a fleet bar chart, context gauges,
-//! and an agent tree whose rows carry an activity lane and a token bar. Exact numbers
-//! live in the detail popup (enter).
+//! The dashboard: a live map of what every agent is doing (`map`), and the same as a list
+//! with conversations (`view`). Reads the DB read-only (except to queue a message), tails transcripts.
+use crate::chat::{self, Chat, Entry, Item};
+use crate::claude::{self, Cmd, Limits};
 use crate::config::{self, Config};
 use crate::db::{self, Event};
 use crate::extras::export_value;
 use crate::hook::now_ms;
-use crate::state::{self, Agent, Kind, Session, Status};
+use crate::inbox::{self, Msg, Reach};
+use crate::live;
+use crate::state::{self, Agent, Ext, Kind, Session, Status};
 use crate::transcript::{Tail, Totals};
 use anyhow::Result;
 use chrono::{Local, TimeZone};
 use ratatui::crossterm::event::{
-    self, Event as CEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+    self, Event as CEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
 };
+use ratatui::crossterm::{execute, terminal::SetTitle};
+use ratatui::layout::Position;
 use ratatui::prelude::*;
-use ratatui::widgets::{
-    Axis, Bar, BarChart, BarGroup, Block, BorderType, Cell, Chart, Clear, Dataset, GraphType,
-    LegendPosition, LineGauge, Paragraph, Row as TRow, Table, TableState, Wrap,
-};
 use rusqlite::Connection;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
+
+pub mod map;
+pub mod terminal;
+pub mod usage;
+mod view;
+use map::Map;
+use terminal::Peek;
+use usage::Spend;
+use view::*;
+pub use view::{draw, human};
 
 // ponytail: loads sessions active in the last 24h and keeps their events in memory; add
 // eviction if a dashboard left open for days gets heavy.
 const WINDOW_MS: i64 = 24 * 3600 * 1000;
 const LOG_KINDS: [&str; 6] = ["all", "tools", "agents", "waits", "errors", "lifecycle"];
-/// Activity lane: LANE columns of BUCKET_MS each (30 x 20 s = last 10 minutes).
-const LANE: usize = 30;
-const BUCKET_MS: i64 = 20_000;
+/// Id of an event made up for a session known only from the registry.
+const SYNTHETIC: i64 = -1;
+/// Below this width the list and the chat take turns on screen.
+const SPLIT_AT: u16 = 100;
 
-const ACC: Color = Color::Cyan;
-const ACC2: Color = Color::Magenta;
-const PALETTE: [Color; 4] = [Color::Cyan, Color::Magenta, Color::Green, Color::Blue];
+const PALETTE: [Color; 5] = [
+    Color::Indexed(111),
+    Color::Indexed(176),
+    Color::Indexed(114),
+    Color::Indexed(180),
+    Color::Indexed(80),
+];
 
-/// Stable color per session (hash of the id), shared by tree, chart and stream.
+/// Stable color per session (hash of the id), shared by the list, chart and stream.
 pub fn scolor(sid: &str) -> Color {
     let h = sid
         .bytes()
@@ -43,47 +61,170 @@ pub fn scolor(sid: &str) -> Color {
     PALETTE[h as usize % PALETTE.len()]
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Map,
+    List,
+    Stream,
+    Usage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    List,
+    Chat,
+}
+
 pub struct Row {
+    /// `<session>` or `<session>/<agent>`.
     pub key: String,
     pub session: usize,
+    pub name: String,
     pub agent: Agent,
     pub prefix: String,
     pub master: bool,
-    pub running: usize,
+    /// Subagents of this session that are not shown because it is folded.
+    pub folded: usize,
     pub totals: Totals,
     pub cost: Option<f64>,
+}
+
+/// One half-typed message. `at` counts characters.
+#[derive(Default, Clone)]
+struct Draft {
+    text: String,
+    at: usize,
+}
+
+impl Draft {
+    fn byte(&self, at: usize) -> usize {
+        self.text
+            .char_indices()
+            .nth(at)
+            .map_or(self.text.len(), |(i, _)| i)
+    }
+    fn insert(&mut self, s: &str) {
+        self.text.insert_str(self.byte(self.at), s);
+        self.at += s.chars().count();
+    }
+    fn delete(&mut self, from: usize, to: usize) {
+        let (a, b) = (self.byte(from), self.byte(to));
+        self.text.replace_range(a..b, "");
+        self.at = from;
+    }
+    fn len(&self) -> usize {
+        self.text.chars().count()
+    }
+}
+
+/// What a click at some place means. Rebuilt on every draw.
+#[derive(Clone, PartialEq, Debug)]
+enum Hit {
+    Row(usize),
+    Tab(Tab),
+    Chat,
+    NextWaiting,
+    // on the map
+    Map,
+    /// Its key, like `Row::key`.
+    Agent(String),
+    Station(usize),
+    Session(String),
+    /// One agent's line on the timeline.
+    Lane(Option<String>),
+    Panel,
+    Entry(usize),
+    Play,
+    Live,
+    /// A row of the `/` menu.
+    Command(usize),
+    /// Out of a session's terminal.
+    Back,
+    /// Something that happened in a session.
+    Moment(String, i64),
+}
+
+/// What Claude Code answered, from the thread that asked.
+enum News {
+    Commands(String, Vec<Cmd>),
+    Limits(Limits),
 }
 
 pub struct App {
     pub db: PathBuf,
     conn: Option<Connection>,
+    ino: u64,
     pub cfg: Config,
+    /// Claude Code's own process registry. None in tests and simulations.
+    pub registry: Option<PathBuf>,
+    /// Claude Code, to ask for its commands and limits. None in tests and simulations.
+    pub claude: Option<PathBuf>,
+    pub rex: PathBuf,
+    news: (Sender<News>, Receiver<News>),
+    /// Per folder.
+    commands: HashMap<String, Vec<Cmd>>,
+    /// Commands to show before Claude Code has answered.
+    known: Vec<Cmd>,
+    menu_at: usize,
+    menu_off: bool,
+    menu_asked: bool,
+    peek: Option<Peek>,
+    pub limits: Option<Limits>,
+    limits_next: i64,
+    spend: Spend,
+    /// Usage of the last 24 hours instead of the running 5.
+    usage_day: bool,
     pub events: Vec<Event>,
     last_id: i64,
     pub tails: HashMap<String, Tail>,
+    links: HashMap<String, String>,
+    /// Open sessions we already looked up in the DB and on disk.
+    fetched: HashSet<String>,
+    procs: HashMap<String, state::Proc>,
     pub sessions: Vec<Session>,
     pub blocked: HashSet<String>,
     pub rows: Vec<Row>,
     pub selected: Option<String>,
-    pub table: TableState,
+    list_top: usize,
+    /// Scrolled with the wheel: stop keeping the selection in view until it moves.
+    list_free: bool,
+    folded: HashSet<String>,
+    pub tab: Tab,
+    pub focus: Focus,
+    pub map: Map,
+    /// Whose conversation is on the right.
+    pub open: Option<String>,
+    chat: Chat,
+    chat_path: Option<String>,
+    lines: Vec<Line<'static>>,
+    lines_for: (u64, usize, bool, usize),
+    messages: Vec<Msg>,
+    waiter: bool,
+    /// The session whose chat is open, and whether we can type into its terminal.
+    typable: (String, bool),
+    /// First visible line; None follows the end.
+    scroll: Option<usize>,
+    /// Lines in the chat when scrolling away from the end, to count what is new.
+    seen: usize,
+    view_h: usize,
+    expanded: bool,
+    drafts: HashMap<String, Draft>,
+    hits: Vec<(Rect, Hit)>,
     pub show_all: bool,
     pub paused: bool,
     pub detail: bool,
     pub help: bool,
-    pub show_log: bool,
     pub filter: String,
     pub editing: bool,
     pub log_session_only: bool,
     pub log_kind: usize,
     pub toast: Option<(String, i64)>,
     pub now: i64,
-    pub spark: Vec<u64>,
+    waiting: HashSet<(String, i64)>,
+    loaded: bool,
+    bell: bool,
     /// Per session: tokens per minute, last 60 minutes.
     pub series: Vec<(String, Vec<u64>)>,
-    /// Row key -> events per lane bucket.
-    pub activity: HashMap<String, [u32; LANE]>,
-    /// Row key -> when it started waiting (permission/input).
-    pub wait_since: HashMap<String, i64>,
     pub tok_hour: u64,
     pub tok_today: u64,
     pub cost_today: Option<f64>,
@@ -94,30 +235,66 @@ impl App {
         App {
             db,
             conn: None,
+            ino: 0,
             cfg,
+            registry: None,
+            claude: None,
+            rex: "rex".into(),
+            news: channel(),
+            commands: HashMap::new(),
+            known: claude::commands(&serde_json::Value::Null, ""),
+            menu_at: 0,
+            menu_off: false,
+            menu_asked: false,
+            peek: None,
+            limits: None,
+            limits_next: 0,
+            spend: Spend::default(),
+            usage_day: false,
             events: vec![],
             last_id: 0,
             tails: HashMap::new(),
+            links: HashMap::new(),
+            fetched: HashSet::new(),
+            procs: HashMap::new(),
             sessions: vec![],
             blocked: HashSet::new(),
             rows: vec![],
             selected: None,
-            table: TableState::default(),
+            list_top: 0,
+            list_free: false,
+            folded: HashSet::new(),
+            tab: Tab::Map,
+            focus: Focus::List,
+            map: Map::default(),
+            open: None,
+            chat: Chat::default(),
+            chat_path: None,
+            lines: vec![],
+            lines_for: (u64::MAX, 0, false, 0),
+            messages: vec![],
+            waiter: false,
+            typable: (String::new(), false),
+            scroll: None,
+            seen: 0,
+            view_h: 0,
+            expanded: false,
+            drafts: HashMap::new(),
+            hits: vec![],
             show_all: false,
             paused: false,
             detail: false,
             help: false,
-            show_log: true,
             filter: String::new(),
             editing: false,
             log_session_only: false,
             log_kind: 0,
             toast: None,
             now: 0,
-            spark: vec![],
+            waiting: HashSet::new(),
+            loaded: false,
+            bell: false,
             series: vec![],
-            activity: HashMap::new(),
-            wait_since: HashMap::new(),
             tok_hour: 0,
             tok_today: 0,
             cost_today: None,
@@ -128,60 +305,174 @@ impl App {
         self.cfg.stale_minutes as i64 * 60_000
     }
 
+    // ── data ─────────────────────────────────────────────────────────────────────────────
+
     pub fn refresh(&mut self, now: i64) {
-        self.now = now;
-        if self.paused {
-            return;
+        self.pass(now);
+        self.read_news();
+        if !self.paused {
+            self.sync();
         }
-        if self.conn.is_none() && self.db.exists() {
-            self.conn = db::open_ro(&self.db).ok();
-        }
-        if let Some(c) = &self.conn {
-            if let Ok(new) = db::load(c, self.last_id, now - WINDOW_MS) {
-                if let Some(l) = new.last() {
-                    self.last_id = l.id;
-                }
-                self.events.extend(new);
-            }
-            self.blocked = db::blocked_all(c).unwrap_or_default();
-        }
+    }
+
+    fn sync(&mut self) {
+        self.read_events();
+        self.read_registry();
         self.rebuild();
-        let paths: Vec<String> = self
+        let mut changed = false;
+        let paths: Vec<(String, String)> = self
             .sessions
             .iter()
-            .flat_map(|s| {
-                s.root
-                    .walk()
-                    .into_iter()
-                    .filter_map(|a| a.transcript.clone())
-            })
+            .flat_map(|s| s.root.walk())
+            .filter_map(|a| Some((a.id.clone(), a.transcript.clone()?)))
             .collect();
-        let mut changed = false;
-        for p in paths {
+        for (id, p) in paths {
+            if !self.links.contains_key(&id) && p.contains("/subagents/") {
+                if let Some(call) = live::launched_by(Path::new(&p)) {
+                    self.links.insert(id, call);
+                    changed = true;
+                }
+            }
             changed |= self.tails.entry(p.clone()).or_default().poll(Path::new(&p));
         }
         if changed {
             self.rebuild();
         }
         self.metrics();
-        self.lanes();
+        self.read_chat();
+        self.watch_waits();
+    }
+
+    fn read_events(&mut self) {
+        // deleted or replaced underneath us (a new simulation, a manual cleanup)
+        let ino = std::fs::metadata(&self.db).map_or(0, |m| m.ino());
+        if ino != self.ino {
+            self.ino = ino;
+            self.conn = None;
+            self.events.clear();
+            self.fetched.clear();
+            self.last_id = 0;
+        }
+        if self.conn.is_none() && ino != 0 {
+            self.conn = db::open_ro(&self.db).ok();
+        }
+        let Some(c) = &self.conn else {
+            self.messages.clear();
+            return;
+        };
+        if let Ok((new, max)) = db::load(c, self.last_id, self.now - WINDOW_MS) {
+            // a session from before the window came back: fetch its history too
+            let known: HashSet<&str> = self.events.iter().map(|e| e.session_id.as_str()).collect();
+            let back: HashSet<String> = new
+                .iter()
+                .filter(|e| self.last_id > 0 && !known.contains(e.session_id.as_str()))
+                .map(|e| e.session_id.clone())
+                .collect();
+            for sid in &back {
+                // up to max: a hook may have written since, and the next read brings that
+                let old = db::load_session(c, sid).unwrap_or_default();
+                self.events.extend(old.into_iter().filter(|e| e.id <= max));
+            }
+            self.events
+                .extend(new.into_iter().filter(|e| !back.contains(&e.session_id)));
+            self.last_id = max;
+        }
+        self.blocked = db::blocked_all(c).unwrap_or_default();
+    }
+
+    /// Sessions that are open right now but have no event in the window: quiet for a day,
+    /// or started before agentdash was installed. Their process is the proof they exist.
+    fn read_registry(&mut self) {
+        let Some(dir) = &self.registry else { return };
+        self.procs = live::sessions(dir);
+        // an open session we only know from here closes when its process does
+        let procs = &self.procs;
+        self.fetched.retain(|sid| procs.contains_key(sid));
+        self.events
+            .retain(|e| e.id != SYNTHETIC || procs.get(&e.session_id).is_some_and(|p| p.alive));
+        for e in &mut self.events {
+            if e.id == SYNTHETIC && e.transcript.is_none() {
+                let t = live::transcript(dir, &e.session_id);
+                e.transcript = t.map(|t| t.to_string_lossy().into_owned());
+            }
+        }
+        let known: HashSet<&str> = self.events.iter().map(|e| e.session_id.as_str()).collect();
+        let missing: Vec<(String, state::Proc)> = procs
+            .iter()
+            .filter(|(sid, p)| {
+                p.alive && !known.contains(sid.as_str()) && !self.fetched.contains(*sid)
+            })
+            .map(|(sid, p)| (sid.clone(), p.clone()))
+            .collect();
+        for (sid, p) in missing {
+            let mut evs = self
+                .conn
+                .as_ref()
+                .and_then(|c| db::load_session(c, &sid).ok())
+                .unwrap_or_default();
+            evs.retain(|e| e.id <= self.last_id);
+            if evs.is_empty() {
+                evs.push(Event {
+                    id: SYNTHETIC,
+                    ts: p.since - 1, // so that a busy process counts as newer
+                    session_id: sid.clone(),
+                    event: "SessionStart".into(),
+                    cwd: Some(p.cwd),
+                    transcript: live::transcript(dir, &sid)
+                        .map(|t| t.to_string_lossy().into_owned()),
+                    ..Default::default()
+                });
+            }
+            self.events.extend(evs);
+            self.fetched.insert(sid);
+        }
     }
 
     fn rebuild(&mut self) {
-        let totals: HashMap<String, Totals> = self
-            .tails
-            .iter()
-            .map(|(k, t)| (k.clone(), t.totals.clone()))
-            .collect();
-        self.sessions = state::build(&self.events, self.now, self.stale_ms(), &totals);
+        let ext = Ext {
+            totals: self
+                .tails
+                .iter()
+                .map(|(k, t)| (k.clone(), t.totals.clone()))
+                .collect(),
+            phases: self
+                .tails
+                .iter()
+                .map(|(k, t)| (k.clone(), t.phase))
+                .collect(),
+            live: self.procs.clone(),
+            links: self.links.clone(),
+            window: self.cfg.context_window,
+        };
+        self.sessions = state::build(&self.events, self.now, self.stale_ms(), &ext);
+        // several open sessions in one folder need more than its name
+        let open = |s: &&Session| !matches!(s.root.status, Status::Ended | Status::Stale);
+        let mut same: HashMap<String, usize> = HashMap::new();
+        for s in self.sessions.iter().filter(open) {
+            *same.entry(session_name(s)).or_default() += 1;
+        }
+        for s in &mut self.sessions {
+            let folder = session_name(s);
+            if same.get(&folder).is_some_and(|n| *n > 1) {
+                let own = s.name.clone().unwrap_or_else(|| short(&s.id));
+                s.label = format!("{folder} · {}", cut(Line::raw(own), 24));
+            }
+        }
         self.rebuild_rows();
     }
 
     fn rebuild_rows(&mut self) {
         let f = self.filter.to_lowercase();
+        let keep = |id: &str| {
+            [&self.selected, &self.open]
+                .into_iter()
+                .flatten()
+                .any(|k| k.split('/').next() == Some(id))
+        };
         let mut rows = vec![];
         for (si, s) in self.sessions.iter().enumerate() {
-            if !self.show_all && matches!(s.root.status, Status::Ended | Status::Stale) {
+            let over = matches!(s.root.status, Status::Ended | Status::Stale);
+            if over && !self.show_all && !keep(&s.id) {
                 continue;
             }
             if !f.is_empty() && !matches_filter(s, &f) {
@@ -195,35 +486,99 @@ impl App {
                 .iter()
                 .filter_map(|a| self.cfg.cost(&a.totals))
                 .reduce(|a, b| a + b);
+            let mut kids = vec![];
+            push_children(&s.root.children, si, &s.id, "", &self.cfg, &mut kids);
+            let fold = self.folded.contains(&s.id);
             rows.push(Row {
                 key: s.id.clone(),
                 session: si,
+                name: session_name(s),
                 agent: m,
                 prefix: String::new(),
                 master: true,
-                running: s.running_subagents(),
+                folded: if fold { kids.len() } else { 0 },
                 totals: s.totals(),
                 cost,
             });
-            push_children(
-                &s.root.children,
-                si,
-                &s.id,
-                "",
-                self.cfg.show_internal,
-                &self.cfg,
-                &mut rows,
-            );
+            if !fold {
+                rows.extend(kids);
+            }
         }
         self.rows = rows;
-        let idx = self
-            .selected
-            .as_ref()
-            .and_then(|k| self.rows.iter().position(|r| &r.key == k))
-            .unwrap_or_else(|| self.table.selected().unwrap_or(0))
-            .min(self.rows.len().saturating_sub(1));
-        self.table.select((!self.rows.is_empty()).then_some(idx));
-        self.selected = self.rows.get(idx).map(|r| r.key.clone());
+        // "Starting" rows are keyed by their tool call until the agent has an id
+        let follow = |k: &String| -> Option<String> {
+            if self.rows.iter().any(|r| &r.key == k) {
+                return Some(k.clone());
+            }
+            let (sid, id) = k.split_once('/')?;
+            self.rows
+                .iter()
+                .find(|r| {
+                    r.agent.tool_use_id.as_deref() == Some(id)
+                        && r.key.split('/').next() == Some(sid)
+                })
+                .map(|r| r.key.clone())
+        };
+        let at = self.cursor();
+        let selected = self.selected.as_ref().and_then(follow);
+        let open = self.open.as_ref().and_then(follow);
+        if let (Some(old), Some(new)) = (&self.open, &open) {
+            if old != new {
+                if let Some(d) = self.drafts.remove(old) {
+                    self.drafts.insert(new.clone(), d);
+                }
+            }
+        }
+        // a filtered-out or folded chat stays open: only its row is hidden
+        self.open = open.or(self.open.take());
+        self.selected = selected.or_else(|| {
+            let i = at.min(self.rows.len().saturating_sub(1));
+            self.rows.get(i).map(|r| r.key.clone())
+        });
+        if self.focus == Focus::List {
+            self.open.clone_from(&self.selected);
+        }
+    }
+
+    /// Index of the selected row; remembers the last position when the row is gone.
+    fn cursor(&self) -> usize {
+        self.rows
+            .iter()
+            .position(|r| Some(&r.key) == self.selected.as_ref())
+            .unwrap_or(self.list_top)
+    }
+
+    fn read_chat(&mut self) {
+        let target = self.target().map(|(s, a)| {
+            let over = !a.status.live() && a.kind != Kind::Master
+                || matches!(s.root.status, Status::Ended | Status::Stale);
+            (s.id.clone(), s.cwd.clone(), a.transcript.clone(), over)
+        });
+        let Some((sid, cwd, path, over)) = target else {
+            self.chat = Chat::default();
+            self.chat_path = None;
+            self.messages.clear();
+            return;
+        };
+        if path != self.chat_path {
+            self.chat = Chat::new(cwd);
+            self.lines_for.0 = u64::MAX;
+            self.chat_path.clone_from(&path);
+        }
+        if let Some(p) = &path {
+            self.chat.poll(Path::new(p));
+        }
+        if over {
+            self.chat.settle();
+        }
+        if let Some(c) = &self.conn {
+            self.messages = inbox::list(c, &sid).unwrap_or_default();
+            self.waiter = inbox::waiter_pid(c, &sid).is_some();
+        }
+        // finding the pane starts a process: once per conversation
+        if self.typable.0 != sid {
+            self.typable = (sid.clone(), self.pane(&sid).is_some());
+        }
     }
 
     fn metrics(&mut self) {
@@ -245,7 +600,6 @@ impl App {
                     .filter_map(move |a| a.transcript.as_deref().map(|p| (p, s.id.as_str())))
             })
             .collect();
-        let mut spark = vec![0u64; 60];
         let mut per: HashMap<String, Vec<u64>> = HashMap::new();
         let (mut hour, mut today, mut cost) = (0u64, 0u64, None::<f64>);
         for (path, t) in &self.tails {
@@ -255,7 +609,6 @@ impl App {
                 if m > now_min - 60 && m <= now_min {
                     let i = (59 - (now_min - m)) as usize;
                     hour += sum;
-                    spark[i] += sum;
                     per.entry(sid.to_string()).or_insert_with(|| vec![0; 60])[i] += sum;
                 }
                 if m >= mid_min {
@@ -267,57 +620,53 @@ impl App {
             }
         }
         let mut series: Vec<(String, Vec<u64>)> = per.into_iter().collect();
-        series.sort_by_key(|(_, v)| std::cmp::Reverse(v.iter().sum::<u64>()));
+        series.sort_by_key(|(id, v)| (std::cmp::Reverse(v.iter().sum::<u64>()), id.clone()));
         self.series = series;
-        self.spark = spark;
         self.tok_hour = hour;
         self.tok_today = today;
         self.cost_today = cost;
     }
 
-    fn lanes(&mut self) {
-        let start = self.now - LANE as i64 * BUCKET_MS;
-        let mut act: HashMap<String, [u32; LANE]> = HashMap::new();
-        let mut wait: HashMap<String, i64> = HashMap::new();
-        for e in &self.events {
-            let key = match &e.agent_id {
-                Some(a) => format!("{}/{a}", e.session_id),
-                None => e.session_id.clone(),
-            };
-            match e.event.as_str() {
-                "PermissionRequest" => {
-                    wait.insert(key.clone(), e.ts);
-                }
-                "Notification"
-                    if matches!(
-                        e.label.as_deref(),
-                        Some("permission_prompt" | "idle_prompt")
-                    ) =>
-                {
-                    wait.entry(key.clone()).or_insert(e.ts);
-                }
-                "PostToolUse" | "PostToolUseFailure" | "PermissionDenied" | "UserPromptSubmit"
-                | "SubagentStop" | "Stop" | "SessionEnd" => {
-                    wait.remove(&key);
-                }
-                _ => {}
-            }
-            if e.ts >= start
-                && matches!(
-                    e.event.as_str(),
-                    "PreToolUse" | "UserPromptSubmit" | "SubagentStart" | "PreCompact"
-                )
-            {
-                let i = ((e.ts - start) / BUCKET_MS).clamp(0, LANE as i64 - 1) as usize;
-                act.entry(key).or_insert([0; LANE])[i] += 1;
-            }
-        }
-        self.activity = act;
-        self.wait_since = wait;
+    /// Ring once for each new wait. Waits that were there before we opened stay quiet.
+    fn watch_waits(&mut self) {
+        let now: HashSet<(String, i64)> =
+            self.waiting_agents().map(|(k, a)| (k, a.since)).collect();
+        self.bell |= self.loaded && self.cfg.bell && now.iter().any(|w| !self.waiting.contains(w));
+        self.waiting = now;
+        self.loaded = true;
+    }
+
+    /// True once per new wait: time to ring the terminal bell.
+    pub fn take_bell(&mut self) -> bool {
+        std::mem::take(&mut self.bell)
+    }
+
+    fn waiting_agents(&self) -> impl Iterator<Item = (String, &Agent)> {
+        self.sessions.iter().flat_map(|s| {
+            s.root
+                .walk()
+                .into_iter()
+                .filter(|a| a.status == Status::Waiting)
+                .map(|a| (row_key(s, a), a))
+        })
+    }
+
+    fn find(&self, key: &str) -> Option<(&Session, &Agent)> {
+        let sid = key.split('/').next()?;
+        let s = self.sessions.iter().find(|s| s.id == sid)?;
+        let a = s.root.walk().into_iter().find(|a| row_key(s, a) == key)?;
+        Some((s, a))
+    }
+
+    /// The agent whose chat is open.
+    fn target(&self) -> Option<(&Session, &Agent)> {
+        self.find(self.open.as_ref()?)
     }
 
     fn selected_row(&self) -> Option<&Row> {
-        self.table.selected().and_then(|i| self.rows.get(i))
+        self.rows
+            .iter()
+            .find(|r| Some(&r.key) == self.selected.as_ref())
     }
 
     fn selected_session(&self) -> Option<&Session> {
@@ -328,18 +677,63 @@ impl App {
         self.toast = Some((s.into(), self.now));
     }
 
-    fn select(&mut self, i: usize) {
+    // ── input ────────────────────────────────────────────────────────────────────────────
+
+    /// Whether a row can be seen: the map leaves out what has finished.
+    fn there(&self, i: usize) -> bool {
+        let r = &self.rows[i];
+        self.tab != Tab::Map || r.master || self.map.on_screen(&r.agent, self.now)
+    }
+
+    pub fn select(&mut self, i: usize) {
         if self.rows.is_empty() {
             return;
         }
-        let i = i.min(self.rows.len() - 1);
-        self.table.select(Some(i));
-        self.selected = Some(self.rows[i].key.clone());
+        let key = self.rows[i.min(self.rows.len() - 1)].key.clone();
+        self.selected = Some(key.clone());
+        self.list_free = false;
+        self.show(key);
+    }
+
+    fn show(&mut self, key: String) {
+        if self.open.as_ref() != Some(&key) {
+            self.open = Some(key);
+            self.scroll = None;
+        }
+        self.read_chat();
+    }
+
+    fn next_waiting(&mut self) {
+        let all: Vec<String> = self.waiting_agents().map(|(k, _)| k).collect();
+        let at = all.iter().position(|k| Some(k) == self.selected.as_ref());
+        let Some(k) = all.get(at.map_or(0, |i| (i + 1) % all.len())).cloned() else {
+            return self.say("nobody is waiting for you");
+        };
+        if let Some(sid) = k.split('/').next() {
+            self.folded.remove(sid);
+        }
+        if self.tab != Tab::Map {
+            self.tab = Tab::List;
+        }
+        self.selected = Some(k.clone());
+        self.list_free = false;
+        self.rebuild_rows();
+        if self.selected.as_ref() != Some(&k) {
+            self.filter.clear(); // it was hiding the one who needs you
+            self.selected = Some(k.clone());
+            self.rebuild_rows();
+        }
+        self.show(k);
     }
 
     /// Returns true to quit.
     pub fn key(&mut self, k: KeyEvent) -> bool {
-        if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
+        if self.terminal_shown() {
+            self.terminal_key(k);
+            return false;
+        }
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && k.code == KeyCode::Char('c') {
             return true;
         }
         if self.editing {
@@ -352,15 +746,16 @@ impl App {
                 KeyCode::Backspace => {
                     self.filter.pop();
                 }
-                KeyCode::Char(c) => self.filter.push(c),
+                KeyCode::Char(c) if !ctrl => self.filter.push(c),
                 _ => {}
             }
             self.rebuild_rows();
+            self.read_chat();
             return false;
         }
         if self.help || self.detail {
             match k.code {
-                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?') => {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?' | 'i') => {
                     self.help = false;
                     self.detail = false;
                     return false;
@@ -369,49 +764,378 @@ impl App {
                 _ => {}
             }
         }
-        let cur = self.table.selected().unwrap_or(0);
+        if matches!(self.tab, Tab::Map | Tab::List) && self.focus == Focus::Chat {
+            self.chat_key(k);
+            return false;
+        }
+        if (self.tab == Tab::Map && self.map_key(k))
+            || (self.tab == Tab::Usage && self.usage_key(k))
+        {
+            return false;
+        }
+        let cur = self.cursor();
         match k.code {
-            KeyCode::Char('q') | KeyCode::Esc => return true,
-            KeyCode::Down | KeyCode::Char('j') => self.select(cur + 1),
-            KeyCode::Up | KeyCode::Char('k') => self.select(cur.saturating_sub(1)),
+            KeyCode::Char('q') => return true,
+            KeyCode::Esc if self.tab != Tab::Map => self.tab = Tab::Map,
+            KeyCode::Esc if !self.filter.is_empty() => {
+                self.filter.clear();
+                self.rebuild_rows();
+            }
+            KeyCode::Esc => self.say("q quits"),
+            KeyCode::Char('1') => self.tab = Tab::Map,
+            KeyCode::Char('2') => self.tab = Tab::List,
+            KeyCode::Char('3') => self.tab = Tab::Stream,
+            KeyCode::Char('4') => self.tab = Tab::Usage,
+            KeyCode::Down | KeyCode::Char('j') => {
+                let next = (cur + 1..self.rows.len()).find(|&i| self.there(i));
+                self.select(next.unwrap_or(cur));
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                let next = (0..cur).rev().find(|&i| self.there(i));
+                self.select(next.unwrap_or(cur));
+            }
             KeyCode::PageDown => self.select(cur + 10),
             KeyCode::PageUp => self.select(cur.saturating_sub(10)),
             KeyCode::Home | KeyCode::Char('g') => self.select(0),
             KeyCode::End | KeyCode::Char('G') => self.select(usize::MAX),
+            KeyCode::Left | KeyCode::Char('h') => self.fold(true),
+            KeyCode::Right | KeyCode::Char('l') => self.fold(false),
+            KeyCode::Enter | KeyCode::Tab => {
+                if self.tab != Tab::Map {
+                    self.tab = Tab::List;
+                }
+                if self.target().is_some() {
+                    self.focus = Focus::Chat;
+                }
+            }
+            KeyCode::Char('n') => self.next_waiting(),
+            KeyCode::Char('a') => self.show_terminal(),
             KeyCode::Char('/') => self.editing = true,
             KeyCode::Char('s') => {
                 self.show_all = !self.show_all;
                 self.rebuild_rows();
+                self.read_chat();
                 self.say(if self.show_all {
-                    "showing ended + stale sessions"
+                    "showing finished sessions"
                 } else {
-                    "hiding ended + stale sessions"
+                    "hiding finished sessions"
                 });
             }
-            KeyCode::Enter => self.detail = !self.detail,
-            KeyCode::Char('?') => self.help = !self.help,
-            KeyCode::Char('l') => self.show_log = !self.show_log,
+            KeyCode::Char('i') => self.detail = self.selected_row().is_some(),
+            KeyCode::Char('?') => self.help = true,
+            KeyCode::Char('o') => self.expanded = !self.expanded,
             KeyCode::Char('p') => {
                 self.paused = !self.paused;
-                self.say(if self.paused {
-                    "refresh paused"
-                } else {
-                    "refresh resumed"
-                });
+                self.say(if self.paused { "paused" } else { "live again" });
             }
-            KeyCode::Char('f') => {
+            KeyCode::Char('f') if self.tab == Tab::Stream => {
                 self.log_kind = (self.log_kind + 1) % LOG_KINDS.len();
-                self.show_log = true;
             }
-            KeyCode::Char('t') => {
+            KeyCode::Char('t') if self.tab == Tab::Stream => {
                 self.log_session_only = !self.log_session_only;
-                self.show_log = true;
             }
             KeyCode::Char('e') => self.export(),
             KeyCode::Char('b') => self.toggle_block(),
             _ => {}
         }
         false
+    }
+
+    fn fold(&mut self, on: bool) {
+        let Some(key) = &self.selected else { return };
+        let sid = key.split('/').next().unwrap_or("").to_string();
+        if on {
+            self.folded.insert(sid.clone());
+            self.selected = Some(sid);
+        } else {
+            self.folded.remove(&sid);
+        }
+        self.rebuild_rows();
+        self.read_chat();
+    }
+
+    fn chat_key(&mut self, k: KeyEvent) {
+        let Some(key) = self.open.clone() else {
+            self.focus = Focus::List;
+            return;
+        };
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+        let shift = k.modifiers.contains(KeyModifiers::SHIFT);
+        let page = self.view_h.saturating_sub(2).max(1) as isize;
+        let empty = self.drafts.get(&key).is_none_or(|d| d.text.is_empty());
+        if self.menu_key(k) {
+            return;
+        }
+        match k.code {
+            KeyCode::Char('t') if ctrl => return self.show_terminal(),
+            KeyCode::Esc => {
+                self.focus = Focus::List;
+                self.rebuild_rows();
+                self.read_chat();
+                return;
+            }
+            KeyCode::Tab => return self.step(1),
+            KeyCode::BackTab => return self.step(-1),
+            KeyCode::PageUp => return self.scroll_by(-page),
+            KeyCode::PageDown => return self.scroll_by(page),
+            KeyCode::Up => return self.scroll_by(-1),
+            KeyCode::Down => return self.scroll_by(1),
+            KeyCode::End if empty => {
+                self.scroll = None;
+                return;
+            }
+            KeyCode::Home if empty => {
+                self.scroll = Some(0);
+                self.seen = self.lines.len();
+                return;
+            }
+            KeyCode::Enter if !alt && !shift => return self.send(&key),
+            KeyCode::Char('n') if ctrl => return self.step(1),
+            KeyCode::Char('p') if ctrl => return self.step(-1),
+            KeyCode::Char('o') if ctrl => {
+                self.expanded = !self.expanded;
+                return;
+            }
+            KeyCode::Char('x') if ctrl => return self.withdraw(&key),
+            _ => {}
+        }
+        let d = self.drafts.entry(key).or_default();
+        let (at, len) = (d.at, d.len());
+        match k.code {
+            KeyCode::Enter => d.insert("\n"),
+            KeyCode::Char('j') if ctrl => d.insert("\n"),
+            KeyCode::Char('u') if ctrl => d.delete(0, at),
+            KeyCode::Char('a') if ctrl => d.at = 0,
+            KeyCode::Char('e') if ctrl => d.at = len,
+            KeyCode::Char('w') if ctrl => {
+                let left: Vec<char> = d.text.chars().take(at).collect();
+                let word = left.iter().rposition(|c| !c.is_whitespace()).unwrap_or(0);
+                let from = left[..word].iter().rposition(|c| c.is_whitespace());
+                d.delete(from.map_or(0, |i| i + 1), at);
+            }
+            KeyCode::Char(c) if !ctrl && !alt => d.insert(&c.to_string()),
+            KeyCode::Backspace if at > 0 => d.delete(at - 1, at),
+            KeyCode::Delete if at < len => d.delete(at, at + 1),
+            KeyCode::Left => d.at = at.saturating_sub(1),
+            KeyCode::Right => d.at = (at + 1).min(len),
+            KeyCode::Home => d.at = 0,
+            KeyCode::End => d.at = len,
+            _ => {}
+        }
+        self.edited();
+    }
+
+    /// Next / previous agent without leaving the chat.
+    fn step(&mut self, by: isize) {
+        let n = self.rows.len();
+        if n > 0 {
+            let i = self.cursor() as isize + by;
+            self.select(i.rem_euclid(n as isize) as usize);
+        }
+    }
+
+    fn scroll_by(&mut self, by: isize) {
+        let end = self.lines.len().saturating_sub(self.view_h);
+        let from = self.scroll.unwrap_or(end);
+        let to = from.saturating_add_signed(by);
+        if self.scroll.is_none() {
+            self.seen = self.lines.len();
+        }
+        self.scroll = (to < end).then_some(to);
+    }
+
+    pub fn paste(&mut self, s: String) {
+        let s = s.replace("\r\n", "\n").replace('\r', "\n");
+        if self.terminal_shown() {
+            return self.terminal_paste(&s);
+        }
+        if self.editing {
+            self.filter.push_str(s.lines().next().unwrap_or(""));
+            self.rebuild_rows();
+        } else if let (Focus::Chat, Some(k)) = (self.focus, &self.open) {
+            self.drafts.entry(k.clone()).or_default().insert(&s);
+            self.edited();
+        }
+    }
+
+    fn hit_at(&self, p: Position) -> Option<Hit> {
+        let hit = self.hits.iter().rev().find(|(r, _)| r.contains(p));
+        hit.map(|(_, h)| h.clone())
+    }
+
+    pub fn mouse(&mut self, m: MouseEvent) {
+        let hit = self.hit_at(Position::new(m.column, m.row));
+        if self.help || self.detail {
+            if matches!(m.kind, MouseEventKind::Down(_)) {
+                self.help = false;
+                self.detail = false;
+            }
+            return;
+        }
+        let click = matches!(m.kind, MouseEventKind::Down(MouseButton::Left));
+        if self.terminal_shown() {
+            let page = match m.kind {
+                MouseEventKind::ScrollUp => KeyCode::PageUp,
+                MouseEventKind::ScrollDown => KeyCode::PageDown,
+                _ if !click => return,
+                _ => {
+                    if matches!(hit, Some(Hit::Back | Hit::Tab(_))) {
+                        self.leave_terminal();
+                    }
+                    if let Some(Hit::Tab(t)) = hit {
+                        self.tab = t;
+                    }
+                    return;
+                }
+            };
+            return self.terminal_key(KeyEvent::new(page, KeyModifiers::NONE));
+        }
+        if let (true, Some(Hit::Command(i))) = (click, &hit) {
+            return self.take_command(*i, " ");
+        }
+        self.map.pointer = Some(Position::new(m.column, m.row));
+        if self.tab == Tab::Map {
+            self.map_mouse(m, hit.clone());
+        }
+        let wheel = match m.kind {
+            _ if self.tab == Tab::Map && !matches!(m.kind, MouseEventKind::Down(_)) => return,
+            MouseEventKind::ScrollUp => -3,
+            MouseEventKind::ScrollDown => 3,
+            MouseEventKind::Down(MouseButton::Left) => 0,
+            _ => return,
+        };
+        match hit {
+            Some(Hit::Chat) if wheel != 0 => self.scroll_by(wheel),
+            Some(Hit::Row(_)) if wheel != 0 => {
+                self.list_top = self
+                    .list_top
+                    .saturating_add_signed(wheel.signum())
+                    .min(self.rows.len().saturating_sub(1));
+                self.list_free = true;
+            }
+            _ if wheel != 0 => {}
+            Some(Hit::Row(i)) => {
+                self.select(i);
+                self.focus = Focus::Chat;
+            }
+            Some(Hit::Tab(t)) => self.tab = t,
+            Some(Hit::Session(k)) if self.tab == Tab::Usage => {
+                self.tab = Tab::Map;
+                self.go_live();
+                self.talk(k);
+            }
+            Some(Hit::Moment(k, ts)) => {
+                self.tab = Tab::Map;
+                self.pick_session(k);
+                self.read_scene();
+                self.go(ts);
+            }
+            Some(Hit::Chat) if self.target().is_some() => self.focus = Focus::Chat,
+            Some(Hit::NextWaiting) => self.next_waiting(),
+            _ => {}
+        }
+    }
+
+    /// Screen line where row `i` was last drawn, if it was.
+    pub fn row_at(&self, i: usize) -> Option<u16> {
+        self.hits.iter().find_map(|(r, h)| match h {
+            Hit::Row(n) if *n == i && !r.is_empty() => Some(r.y),
+            _ => None,
+        })
+    }
+
+    fn reach(&self) -> Option<Reach> {
+        let (s, a) = self.target()?;
+        Some(inbox::reach(s, a, self.waiter))
+    }
+
+    fn send(&mut self, key: &str) {
+        let text = self
+            .drafts
+            .get(key)
+            .map_or("", |d| d.text.trim())
+            .to_string();
+        if text.is_empty() {
+            return;
+        }
+        // the open chat can be a moment behind: judge by what is true now
+        self.sync();
+        let Some((s, a)) = self.target() else { return };
+        let (sid, id, master) = (s.id.clone(), a.id.clone(), a.kind == Kind::Master);
+        let row = row_key(s, a);
+        let command = claude::is_command(&text);
+        if command && !master {
+            return self.say("not sent: commands go to the main agent, not to a subagent");
+        }
+        // an idle session: typed there it is an ordinary prompt, and starts it right away
+        let idle = matches!(self.reach(), Some(Reach::NextPrompt | Reach::Wakes));
+        if command || (master && idle) {
+            if self.type_there(&sid, &text) {
+                self.drafts.remove(key);
+                self.scroll = None;
+                return;
+            }
+            if command {
+                return;
+            }
+        }
+        let via = match self.reach() {
+            Some(Reach::No(why)) => return self.say(format!("not sent: {why}")),
+            r => r == Some(Reach::ViaMain),
+        };
+        let agent = (!master).then_some(id.as_str());
+        let now = self.now;
+        let r = db::open_rw(&self.db).and_then(|c| {
+            let id = inbox::send(&c, &sid, agent, &text, now)?;
+            if via {
+                inbox::send_via_main(&c, id)?;
+            }
+            Ok(())
+        });
+        match r {
+            Ok(()) => {
+                // a "Starting" agent can have got its real key in the sync above
+                self.drafts.remove(key);
+                self.drafts.remove(&row);
+                self.scroll = None;
+                self.read_chat();
+            }
+            Err(e) => self.say(format!("not sent: {e}")),
+        }
+    }
+
+    /// Take back the newest message that has not been delivered, into the draft.
+    fn withdraw(&mut self, key: &str) {
+        let Some(m) = self.mine().filter(|m| m.delivered.is_none()).last() else {
+            return self.say("nothing queued to take back");
+        };
+        let (id, text) = (m.id, m.text.clone());
+        match db::open_rw(&self.db).and_then(|c| inbox::withdraw(&c, id)) {
+            Ok(true) => {
+                let d = self.drafts.entry(key.to_string()).or_default();
+                if !d.text.is_empty() {
+                    d.text.push('\n');
+                }
+                d.text.push_str(&text);
+                d.at = d.len();
+            }
+            Ok(false) => self.say("already delivered"),
+            Err(e) => self.say(format!("could not take it back: {e}")),
+        }
+        self.read_chat();
+    }
+
+    /// Messages sent to the agent whose chat is open.
+    fn mine(&self) -> impl Iterator<Item = &Msg> {
+        let id = self
+            .open
+            .as_deref()
+            .and_then(|k| k.split_once('/'))
+            .map(|(_, a)| a);
+        self.messages
+            .iter()
+            .filter(move |m| m.agent_id.as_deref() == id)
     }
 
     fn export(&mut self) {
@@ -425,7 +1149,7 @@ impl App {
             .cloned()
             .collect();
         let v = export_value(s, &evs);
-        let dir = db::data_dir().join("exports");
+        let dir = self.db.with_file_name("exports");
         let path = dir.join(format!(
             "{}-{}.json",
             s.id,
@@ -459,9 +1183,9 @@ impl App {
                     self.blocked.remove(&sid);
                 }
                 self.say(if on {
-                    format!("⊘ new subagents BLOCKED for {}", short(&sid))
+                    format!("⊘ no new agents for {}", short(&sid))
                 } else {
-                    format!("new subagents allowed for {}", short(&sid))
+                    format!("new agents allowed for {}", short(&sid))
                 });
             }
             Err(e) => self.say(format!("could not write flag: {e}")),
@@ -469,1250 +1193,88 @@ impl App {
     }
 }
 
-fn matches_filter(s: &Session, f: &str) -> bool {
-    let hay = |x: &str| x.to_lowercase().contains(f);
-    hay(&s.id)
-        || hay(&s.cwd)
-        || hay(&s.model)
-        || s.root
-            .walk()
-            .iter()
-            .any(|a| hay(&a.agent_type) || hay(&a.description) || hay(a.status.label()))
-}
+// ── running ──────────────────────────────────────────────────────────────────────────────
 
-fn push_children(
-    children: &[Agent],
-    si: usize,
-    sid: &str,
-    indent: &str,
-    internal: bool,
-    cfg: &Config,
-    rows: &mut Vec<Row>,
-) {
-    let vis: Vec<&Agent> = children
-        .iter()
-        .filter(|a| a.kind != Kind::Internal || internal)
-        .collect();
-    for (i, a) in vis.iter().enumerate() {
-        let last = i + 1 == vis.len();
-        let mut c = (*a).clone();
-        c.children.clear();
-        rows.push(Row {
-            key: format!("{sid}/{}", a.id),
-            session: si,
-            prefix: format!("{indent}{}", if last { "└─" } else { "├─" }),
-            master: false,
-            running: 0,
-            totals: a.totals.clone(),
-            cost: cfg.cost(&a.totals),
-            agent: c,
-        });
-        let next = format!("{indent}{}", if last { "  " } else { "│ " });
-        push_children(&a.children, si, sid, &next, internal, cfg, rows);
-    }
-}
-
-// ── formatting ───────────────────────────────────────────────────────────────────────────
-
-pub fn human(n: u64) -> String {
-    match n {
-        0..=999 => n.to_string(),
-        1_000..=999_999 => format!("{:.1}k", n as f64 / 1e3),
-        _ => format!("{:.2}M", n as f64 / 1e6),
-    }
-}
-
-/// Compact form for big digits: 3 significant-ish chars.
-fn compact(n: u64) -> String {
-    match n {
-        0..=999 => n.to_string(),
-        1_000..=9_999 => format!("{:.1}k", n as f64 / 1e3),
-        10_000..=999_999 => format!("{}k", n / 1000),
-        1_000_000..=9_999_999 => format!("{:.1}M", n as f64 / 1e6),
-        _ => format!("{}M", n / 1_000_000),
-    }
-}
-
-fn elapsed(ms: i64) -> String {
-    let s = (ms / 1000).max(0);
-    match s {
-        0..=59 => format!("{s}s"),
-        60..=3599 => format!("{}m{:02}s", s / 60, s % 60),
-        _ => format!("{}h{:02}m", s / 3600, (s % 3600) / 60),
-    }
-}
-
-fn clock(ts: i64) -> String {
-    Local
-        .timestamp_millis_opt(ts)
-        .single()
-        .map_or_else(|| "--:--:--".into(), |d| d.format("%H:%M:%S").to_string())
-}
-
-fn short(id: &str) -> &str {
-    &id[..id.len().min(8)]
-}
-
-fn project(cwd: &str) -> &str {
-    cwd.rsplit('/').find(|s| !s.is_empty()).unwrap_or(cwd)
-}
-
-fn dim() -> Style {
-    Style::new().add_modifier(Modifier::DIM)
-}
-
-fn bold(c: Color) -> Style {
-    Style::new().fg(c).add_modifier(Modifier::BOLD)
-}
-
-fn status_color(st: Status) -> Color {
-    match st {
-        Status::Running => Color::Green,
-        Status::Waiting => Color::Yellow,
-        Status::Compacting => Color::Magenta,
-        Status::Failed => Color::Red,
-        Status::Idle => Color::Blue,
-        Status::Done => Color::Cyan,
-        Status::Ended | Status::Stale => Color::Gray,
-    }
-}
-
-/// Status as glyph + text; color is extra, never the only signal.
-fn pill(st: Status) -> Span<'static> {
-    let solid = |t: &'static str, bg: Color| {
-        Span::styled(
-            t,
-            Style::new()
-                .fg(Color::Black)
-                .bg(bg)
-                .add_modifier(Modifier::BOLD),
+fn capture(on: bool) {
+    let mut out = std::io::stdout();
+    let _ = if on {
+        execute!(out, event::EnableMouseCapture, event::EnableBracketedPaste)
+    } else {
+        execute!(
+            out,
+            event::DisableMouseCapture,
+            event::DisableBracketedPaste,
+            SetTitle("")
         )
     };
-    match st {
-        Status::Running => solid(" ▶ RUN  ", Color::Green),
-        Status::Waiting => solid(" ⚠ WAIT ", Color::Yellow),
-        Status::Compacting => solid(" ⟳ CMPCT", Color::Magenta),
-        Status::Failed => solid(" ✖ FAIL ", Color::Red),
-        Status::Idle => Span::styled(" ◌ IDLE ", bold(Color::Blue)),
-        Status::Done => Span::styled(" ✔ DONE ", Style::new().fg(ACC)),
-        Status::Ended => Span::styled(" ■ END  ", dim()),
-        Status::Stale => Span::styled(" ☠ STALE", dim().add_modifier(Modifier::ITALIC)),
-    }
 }
 
-/// 3-row block font for the stat tiles.
-fn glyph3(c: char) -> [&'static str; 3] {
-    match c {
-        '0' => ["█▀█", "█ █", "▀▀▀"],
-        '1' => ["▀█ ", " █ ", "▀▀▀"],
-        '2' => ["▀▀█", "█▀▀", "▀▀▀"],
-        '3' => ["▀▀█", " ▀█", "▀▀▀"],
-        '4' => ["█ █", "▀▀█", "  ▀"],
-        '5' => ["█▀▀", "▀▀█", "▀▀▀"],
-        '6' => ["█▀▀", "█▀█", "▀▀▀"],
-        '7' => ["▀▀█", "  █", "  ▀"],
-        '8' => ["█▀█", "█▀█", "▀▀▀"],
-        '9' => ["█▀█", "▀▀█", "▀▀▀"],
-        '.' => [" ", " ", "▄"],
-        'k' => ["█  ", "█▄▀", "▀ ▀"],
-        'M' => ["█▄ ▄█", "█ ▀ █", "▀   ▀"],
-        '$' => ["▄█▀", "▀█▄", "▀▀ "],
-        _ => ["   ", "▀▀▀", "   "],
-    }
-}
-
-fn big(s: &str, style: Style) -> Vec<Line<'static>> {
-    let mut rows = [String::new(), String::new(), String::new()];
-    for (i, c) in s.chars().enumerate() {
-        let g = glyph3(c);
-        for r in 0..3 {
-            if i > 0 {
-                rows[r].push(' ');
-            }
-            rows[r].push_str(g[r]);
-        }
-    }
-    rows.into_iter()
-        .map(|r| Line::from(Span::styled(r, style)))
-        .collect()
-}
-
-const LOGO: [&str; 2] = [
-    "▄▀█ █▀▀ █▀▀ █▄ █ ▀█▀ █▀▄ ▄▀█ █▀ █ █",
-    "█▀█ █▄█ ██▄ █ ▀█  █  █▄▀ █▀█ ▄█ █▀█",
-];
-
-/// Horizontal bar with eighth-block resolution.
-fn hbar(v: u64, max: u64, width: usize) -> String {
-    const EIGHTHS: [char; 9] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'];
-    if max == 0 {
-        return " ".repeat(width);
-    }
-    let units = ((v as f64 / max as f64) * (width * 8) as f64).round() as usize;
-    let units = units.clamp(usize::from(v > 0), width * 8);
-    let mut s = "█".repeat(units / 8);
-    if units % 8 > 0 {
-        s.push(EIGHTHS[units % 8]);
-    }
-    let n = s.chars().count();
-    s + &" ".repeat(width - n)
-}
-
-fn ctx_gauge(ctx: u64, window: u64) -> Line<'static> {
-    if ctx == 0 || window == 0 {
-        return Line::from(Span::styled("        ·", dim())).right_aligned();
-    }
-    let pct = (ctx * 100 / window).min(999);
-    let color = match pct {
-        0..=59 => Color::Green,
-        60..=84 => Color::Yellow,
-        _ => Color::Red,
-    };
-    let filled = ((pct + 10) / 20).min(5) as usize;
-    Line::from(vec![
-        Span::styled("▰".repeat(filled), Style::new().fg(color)),
-        Span::styled("▱".repeat(5 - filled), dim()),
-        Span::raw(format!("{pct:>3}%")),
-    ])
-    .right_aligned()
-}
-
-fn panel<'a>(title: &'a str) -> Block<'a> {
-    Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(ACC).add_modifier(Modifier::DIM))
-        .title(Line::from(vec![
-            Span::styled("◢ ", Style::new().fg(ACC)),
-            Span::styled(title, bold(ACC2)),
-            Span::raw(" "),
-        ]))
-}
-
-// ── drawing ──────────────────────────────────────────────────────────────────────────────
-
-pub fn draw(f: &mut Frame, app: &mut App) {
-    let log_h = if app.show_log { 8 } else { 0 };
-    let graphs_h = if f.area().height >= 34 { 11 } else { 0 };
-    let [head, graphs, body, log, foot] = Layout::vertical([
-        Constraint::Length(6),
-        Constraint::Length(graphs_h),
-        Constraint::Min(6),
-        Constraint::Length(log_h),
-        Constraint::Length(1),
-    ])
-    .areas(f.area());
-    draw_header(f, app, head);
-    if graphs_h > 0 {
-        draw_graphs(f, app, graphs);
-    }
-    draw_table(f, app, body);
-    if app.show_log {
-        draw_log(f, app, log);
-    }
-    draw_footer(f, app, foot);
-    if app.detail {
-        draw_detail(f, app);
-    }
-    if app.help {
-        draw_help(f);
-    }
-}
-
-fn draw_header(f: &mut Frame, app: &App, area: Rect) {
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(ACC));
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-
-    let active = app
-        .sessions
-        .iter()
-        .filter(|s| s.root.status.live() || s.root.status == Status::Idle)
-        .count();
-    let running: usize = app.sessions.iter().map(Session::running_subagents).sum();
-    let waiting = app
-        .sessions
-        .iter()
-        .flat_map(|s| s.root.walk())
-        .filter(|a| a.status == Status::Waiting)
-        .count();
-    let mut tiles: Vec<(&str, String, Style)> = vec![
-        ("SESSIONS", active.to_string(), bold(ACC)),
-        ("SUBAGENTS ▶", running.to_string(), bold(Color::Green)),
-        (
-            if waiting > 0 {
-                "⚠ WAITING"
-            } else {
-                "WAITING"
-            },
-            waiting.to_string(),
-            if waiting > 0 {
-                bold(Color::Yellow)
-            } else {
-                dim()
-            },
-        ),
-        ("TOKENS · 1H", compact(app.tok_hour), bold(ACC2)),
-        ("TOKENS · TODAY", compact(app.tok_today), bold(ACC2)),
-    ];
-    if let Some(c) = app.cost_today {
-        tiles.push(("EST. $ TODAY", format!("{c:.0}"), bold(Color::Green)));
-    }
-    let tile_w: Vec<u16> = tiles
-        .iter()
-        .map(|(l, v, _)| {
-            let digits: u16 = v
-                .chars()
-                .map(|c| glyph3(c)[0].chars().count() as u16 + 1)
-                .sum();
-            digits.max(l.chars().count() as u16) + 3
-        })
-        .collect();
-    let logo_w = 38u16;
-    let mut cons = vec![Constraint::Length(logo_w)];
-    // drop tiles from the right until they fit
-    let mut used = logo_w;
-    let mut n = 0;
-    for w in &tile_w {
-        if used + w > inner.width {
-            break;
-        }
-        used += w;
-        n += 1;
-    }
-    cons.extend(tile_w[..n].iter().map(|w| Constraint::Length(*w)));
-    cons.push(Constraint::Fill(1));
-    let cols = Layout::horizontal(cons).split(inner);
-
-    let live = if app.paused {
-        Span::styled(
-            " ❚❚ PAUSED ",
-            Style::new()
-                .fg(Color::Black)
-                .bg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        )
-    } else {
-        Span::styled(
-            " ◉ LIVE ",
-            Style::new()
-                .fg(Color::Black)
-                .bg(Color::Green)
-                .add_modifier(Modifier::BOLD),
-        )
-    };
-    let logo = vec![
-        Line::from(vec![
-            Span::styled(
-                &LOGO[0][..LOGO[0].char_indices().nth(20).map_or(0, |x| x.0)],
-                bold(ACC),
-            ),
-            Span::styled(
-                &LOGO[0][LOGO[0].char_indices().nth(20).map_or(0, |x| x.0)..],
-                bold(ACC2),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled(
-                &LOGO[1][..LOGO[1].char_indices().nth(20).map_or(0, |x| x.0)],
-                bold(ACC),
-            ),
-            Span::styled(
-                &LOGO[1][LOGO[1].char_indices().nth(20).map_or(0, |x| x.0)..],
-                bold(ACC2),
-            ),
-        ]),
-        Line::from(Span::styled("claude code · agent telemetry", dim())),
-        Line::from(vec![
-            live,
-            Span::styled(format!(" {}", clock(app.now)), bold(ACC)),
-        ]),
-    ];
-    f.render_widget(Paragraph::new(logo), cols[0].inner(Margin::new(1, 0)));
-    for (i, (label, v, style)) in tiles.into_iter().take(n).enumerate() {
-        let mut lines = vec![Line::from(Span::styled(label, dim()))];
-        lines.extend(big(&v, style));
-        let area = cols[i + 1];
-        f.render_widget(
-            Paragraph::new(lines).block(
-                Block::new()
-                    .borders(ratatui::widgets::Borders::LEFT)
-                    .border_style(dim()),
-            ),
-            area,
-        );
-    }
-}
-
-fn draw_graphs(f: &mut Frame, app: &App, area: Rect) {
-    let narrow = area.width < 150;
-    let [flow, fleet, ctx] = Layout::horizontal([
-        Constraint::Fill(1),
-        Constraint::Length(if narrow { 32 } else { 36 }),
-        Constraint::Length(if narrow { 30 } else { 40 }),
-    ])
-    .areas(area);
-
-    // ── token flow: one braille line per session ──
-    let names: HashMap<&str, &str> = app
-        .sessions
-        .iter()
-        .map(|s| (s.id.as_str(), project(&s.cwd)))
-        .collect();
-    let top: Vec<&(String, Vec<u64>)> = app.series.iter().take(4).collect();
-    let data: Vec<Vec<(f64, f64)>> = top
-        .iter()
-        .map(|(_, v)| {
-            v.iter()
-                .enumerate()
-                .map(|(i, &y)| (i as f64 - 59.0, y as f64))
-                .collect()
-        })
-        .collect();
-    let ymax = app
-        .series
-        .iter()
-        .flat_map(|(_, v)| v.iter().copied())
-        .max()
-        .unwrap_or(0);
-    let block = panel("TOKEN FLOW")
-        .title(Line::from(Span::styled(" tok/min · last 60 min ", dim())).right_aligned());
-    if ymax == 0 {
-        f.render_widget(
-            Paragraph::new(vec![
-                Line::raw(""),
-                Line::raw(""),
-                Line::from(Span::styled(
-                    "· · ·  no tokens in the last hour  · · ·",
-                    dim(),
-                )),
-            ])
-            .alignment(Alignment::Center)
-            .block(block),
-            flow,
-        );
-    } else {
-        let datasets: Vec<Dataset> = top
-            .iter()
-            .zip(&data)
-            .map(|((sid, _), d)| {
-                Dataset::default()
-                    .name(names.get(sid.as_str()).copied().unwrap_or("?").to_string())
-                    .marker(symbols::Marker::Braille)
-                    .graph_type(GraphType::Line)
-                    .style(Style::new().fg(scolor(sid)))
-                    .data(d)
-            })
-            .collect();
-        let chart = Chart::new(datasets)
-            .block(block)
-            .legend_position(Some(LegendPosition::TopLeft))
-            .hidden_legend_constraints((Constraint::Percentage(60), Constraint::Percentage(60)))
-            .x_axis(
-                Axis::default()
-                    .bounds([-59.0, 0.0])
-                    .style(dim())
-                    .labels(["-60m", "-30m", "now"]),
-            )
-            .y_axis(
-                Axis::default()
-                    .bounds([0.0, ymax as f64 * 1.1])
-                    .style(dim())
-                    .labels(["0".to_string(), human(ymax / 2), human(ymax)]),
-            );
-        f.render_widget(chart, flow);
-    }
-
-    // ── fleet: agents by status ──
-    let all: Vec<&Agent> = app
-        .sessions
-        .iter()
-        .filter(|s| app.show_all || !matches!(s.root.status, Status::Ended | Status::Stale))
-        .flat_map(|s| s.root.walk())
-        .filter(|a| a.kind != Kind::Internal)
-        .collect();
-    let count = |st: Status| all.iter().filter(|a| a.status == st).count() as u64;
-    let bars: Vec<Bar> = [
-        (Status::Running, "RUN"),
-        (Status::Waiting, "WAIT"),
-        (Status::Idle, "IDLE"),
-        (Status::Done, "DONE"),
-        (Status::Failed, "FAIL"),
-    ]
-    .into_iter()
-    .map(|(st, l)| {
-        let c = status_color(st);
-        Bar::default()
-            .value(count(st))
-            .label(Line::from(l))
-            .style(Style::new().fg(c))
-            .value_style(
-                Style::new()
-                    .fg(Color::Black)
-                    .bg(c)
-                    .add_modifier(Modifier::BOLD),
-            )
-    })
-    .collect();
-    f.render_widget(
-        BarChart::default()
-            .block(panel("FLEET"))
-            .data(BarGroup::default().bars(&bars))
-            .bar_width(if narrow { 4 } else { 5 })
-            .bar_gap(if narrow { 2 } else { 1 })
-            .label_style(dim()),
-        fleet,
-    );
-
-    // ── context per live session ──
-    let block = panel("CONTEXT");
-    let inner = block.inner(ctx);
-    f.render_widget(block, ctx);
-    let live: Vec<&Session> = app
-        .sessions
-        .iter()
-        .filter(|s| !matches!(s.root.status, Status::Ended | Status::Stale))
-        .take(inner.height as usize / 2)
-        .collect();
-    let window = app.cfg.context_window.max(1);
-    for (i, s) in live.iter().enumerate() {
-        let r = (s.root.totals.context as f64 / window as f64).min(1.0);
-        let color = match (r * 100.0) as u64 {
-            0..=59 => Color::Green,
-            60..=84 => Color::Yellow,
-            _ => Color::Red,
-        };
-        let y = inner.y + i as u16 * 2;
-        let label = Line::from(vec![
-            Span::styled("● ", Style::new().fg(scolor(&s.id))),
-            Span::styled(
-                format!(
-                    "{:<w$.w$}",
-                    project(&s.cwd),
-                    w = (inner.width as usize).saturating_sub(16).min(18)
-                ),
-                Style::new().add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(format!("{:>4.0}%", r * 100.0), Style::new().fg(color)),
-            Span::styled(format!("  {}", human(s.root.totals.context)), dim()),
-        ]);
-        f.render_widget(Paragraph::new(label), Rect::new(inner.x, y, inner.width, 1));
-        f.render_widget(
-            LineGauge::default()
-                .ratio(r)
-                .label("")
-                .filled_style(Style::new().fg(color))
-                .unfilled_style(dim())
-                .filled_symbol("━")
-                .unfilled_symbol("─"),
-            Rect::new(inner.x + 2, y + 1, inner.width.saturating_sub(3), 1),
-        );
-    }
-    if live.is_empty() {
-        f.render_widget(
-            Paragraph::new(Span::styled("no live sessions", dim())).alignment(Alignment::Center),
-            inner,
-        );
-    }
-}
-
-fn lane(app: &App, r: &Row, w: usize) -> Line<'static> {
-    const LEVELS: [char; 4] = ['▂', '▄', '▆', '█'];
-    let a = &r.agent;
-    let color = if r.master {
-        scolor(&app.sessions[r.session].id)
-    } else {
-        ACC2
-    };
-    let counts = app.activity.get(&r.key).copied().unwrap_or([0; LANE]);
-    let start = app.now - LANE as i64 * BUCKET_MS;
-    let end = match a.status {
-        Status::Stale => a.last,
-        _ => a.ended.unwrap_or(app.now),
-    };
-    let waiting = (a.status == Status::Waiting)
-        .then(|| app.wait_since.get(&r.key).copied())
-        .flatten();
-    let spans: Vec<Span> = (LANE - w.min(LANE)..LANE)
-        .map(|i| {
-            let b0 = start + i as i64 * BUCKET_MS;
-            let b1 = b0 + BUCKET_MS;
-            let alive = a.started < b1 && end >= b0;
-            if let Some(w) = waiting {
-                if b1 > w && alive {
-                    return Span::styled("▒", Style::new().fg(Color::Yellow));
-                }
-            }
-            match counts[i] {
-                0 if alive => Span::styled("·", Style::new().fg(color).add_modifier(Modifier::DIM)),
-                0 => Span::raw(" "),
-                c => Span::styled(
-                    LEVELS[(c as usize - 1).min(3)].to_string(),
-                    Style::new().fg(color),
-                ),
-            }
-        })
-        .collect();
-    Line::from(spans)
-}
-
-fn draw_table(f: &mut Frame, app: &mut App, area: Rect) {
-    let max_tok = app.rows.iter().map(|r| r.totals.total()).max().unwrap_or(0);
-    let narrow = area.width < 150;
-    let bar_w = if narrow { 6 } else { 10 };
-    let lane_w = if narrow { 18 } else { LANE };
-    let rows: Vec<TRow> = app
-        .rows
-        .iter()
-        .map(|r| {
-            let a = &r.agent;
-            let s = &app.sessions[r.session];
-            let sc = scolor(&s.id);
-            let mut name = vec![Span::styled(
-                r.prefix.clone(),
-                Style::new().fg(sc).add_modifier(Modifier::DIM),
-            )];
-            if r.master {
-                name.push(Span::styled("◆ ", Style::new().fg(sc)));
-                name.push(Span::styled(project(&s.cwd).to_string(), bold(sc)));
-                if app.blocked.contains(&s.id) {
-                    name.push(Span::styled(" ⊘", bold(Color::Red)));
-                }
-            } else if a.kind == Kind::Internal {
-                name.push(Span::styled("◌ internal", dim()));
-            } else {
-                name.push(Span::styled(
-                    if a.background { "⧗ " } else { "◇ " },
-                    Style::new().fg(ACC2),
-                ));
-                name.push(Span::styled(a.description.clone(), Style::new()));
-                name.push(Span::styled(
-                    format!(" {}", a.agent_type),
-                    Style::new().fg(ACC2).add_modifier(Modifier::DIM),
-                ));
-            }
-            let mut status = vec![pill(a.status)];
-            if r.master && r.running > 0 {
-                status.push(Span::styled(format!(" +{}", r.running), bold(Color::Green)));
-            }
-            let rel = a.doing.replace(&format!("{}/", s.cwd), "");
-            let doing = if a.doing.is_empty() {
-                Span::styled(
-                    if a.status == Status::Running {
-                        "thinking…"
-                    } else {
-                        ""
-                    },
-                    dim(),
-                )
-            } else if a.status == Status::Waiting {
-                Span::styled(rel, bold(Color::Yellow))
-            } else {
-                Span::styled(rel, dim())
-            };
-            let t = r.totals.total();
-            let tokens = Line::from(vec![
-                Span::styled(
-                    hbar(t, max_tok, bar_w),
-                    Style::new().fg(if r.master { sc } else { ACC2 }),
-                ),
-                Span::styled(
-                    format!("{:>7}", if t == 0 { "·".into() } else { human(t) }),
-                    Style::new().add_modifier(Modifier::BOLD),
-                ),
-            ]);
-            let el = elapsed(
-                a.ended.unwrap_or(if a.status == Status::Stale {
-                    a.last
-                } else {
-                    app.now
-                }) - a.started,
-            );
-            let mut row = TRow::new(vec![
-                Cell::from(Line::from(name)),
-                Cell::from(Line::from(status)),
-                Cell::from(lane(app, r, lane_w)),
-                Cell::from(tokens),
-                Cell::from(ctx_gauge(a.totals.context, app.cfg.context_window)),
-                Cell::from(Line::from(Span::styled(el, dim())).right_aligned()),
-                Cell::from(doing),
-            ]);
-            if matches!(a.status, Status::Ended | Status::Stale) {
-                row = row.style(dim());
-            }
-            row
-        })
-        .collect();
-    let header = TRow::new(vec![
-        Cell::from("AGENT"),
-        Cell::from("STATUS"),
-        Cell::from(Line::from(vec![
-            Span::raw("ACTIVITY "),
-            Span::styled(if narrow { "‹6m" } else { "‹10m" }, dim()),
-        ])),
-        Cell::from(Line::from("TOKENS").right_aligned()),
-        Cell::from(Line::from("CONTEXT").right_aligned()),
-        Cell::from(Line::from("⏱").right_aligned()),
-        Cell::from("NOW"),
-    ])
-    .style(bold(ACC));
-    let name_w = app
-        .rows
-        .iter()
-        .map(|r| {
-            let s = &app.sessions[r.session];
-            let n = if r.master {
-                project(&s.cwd).chars().count() + 4
-            } else {
-                r.agent.description.chars().count() + r.agent.agent_type.chars().count() + 3
-            };
-            r.prefix.chars().count() + n
-        })
-        .max()
-        .unwrap_or(20)
-        .clamp(20, 52) as u16;
-    let widths = [
-        Constraint::Length(name_w),
-        Constraint::Length(11),
-        Constraint::Length(lane_w as u16),
-        Constraint::Length(bar_w as u16 + 7),
-        Constraint::Length(9),
-        Constraint::Length(6),
-        Constraint::Fill(2),
-    ];
-    let shown = app.rows.iter().filter(|r| r.master).count();
-    let hidden = app.sessions.len() - shown;
-    let right = format!(
-        " {shown} sessions{}{} ",
-        if hidden > 0 {
-            format!(" · {hidden} hidden (s)")
-        } else {
-            String::new()
-        },
-        if app.filter.is_empty() {
-            String::new()
-        } else {
-            format!(" · filter “{}”", app.filter)
-        }
-    );
-    let block = panel("AGENTS").title(Line::from(Span::styled(right, dim())).right_aligned());
-    let empty = app.rows.is_empty();
-    let table = Table::new(rows, widths)
-        .header(header)
-        .block(block)
-        .column_spacing(1)
-        .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED))
-        .highlight_symbol(Span::styled("▌", bold(ACC2)))
-        .highlight_spacing(ratatui::widgets::HighlightSpacing::Always);
-    f.render_stateful_widget(table, area, &mut app.table);
-    if empty {
-        let msg = if app.conn.is_none() {
-            "◌  no data yet · `agentdash install`, then start Claude Code · or try `agentdash simulate`"
-        } else {
-            "◌  no active sessions · s shows ended/stale · / changes the filter"
-        };
-        f.render_widget(
-            Paragraph::new(Span::styled(msg, dim())).alignment(Alignment::Center),
-            area.inner(Margin::new(2, 3)),
-        );
-    }
-}
-
-fn log_kind_ok(kind: &str, e: &Event) -> bool {
-    let spawn = crate::hook::is_spawn(e.tool.as_deref());
-    match kind {
-        "tools" => matches!(
-            e.event.as_str(),
-            "PreToolUse" | "PostToolUse" | "PostToolUseFailure"
-        ),
-        "agents" => matches!(e.event.as_str(), "SubagentStart" | "SubagentStop") || spawn,
-        "waits" => matches!(e.event.as_str(), "PermissionRequest" | "Notification"),
-        "errors" => {
-            matches!(
-                e.event.as_str(),
-                "PostToolUseFailure" | "StopFailure" | "PermissionDenied"
-            ) || e.extra.get("blocked").is_some()
-        }
-        "lifecycle" => matches!(
-            e.event.as_str(),
-            "SessionStart"
-                | "SessionEnd"
-                | "Stop"
-                | "UserPromptSubmit"
-                | "PreCompact"
-                | "PostCompact"
-        ),
-        _ => true,
-    }
-}
-
-fn glyph(e: &Event) -> (&'static str, Style) {
-    let c = |c: Color| Style::new().fg(c);
-    if e.extra.get("blocked").is_some() {
-        return ("⊘", bold(Color::Red));
-    }
-    match e.event.as_str() {
-        "PreToolUse" => ("▸", c(ACC)),
-        "PostToolUse" => ("✓", c(Color::Green)),
-        "PostToolUseFailure" | "StopFailure" | "PermissionDenied" => ("✖", bold(Color::Red)),
-        "PermissionRequest" | "Notification" => ("⚠", bold(Color::Yellow)),
-        "SubagentStart" => ("⇢", bold(ACC2)),
-        "SubagentStop" => ("⇠", c(ACC2)),
-        "PreCompact" | "PostCompact" => ("⟳", c(ACC2)),
-        "SessionStart" => ("◆", bold(ACC)),
-        "SessionEnd" => ("■", dim()),
-        "UserPromptSubmit" => ("✎", Style::new().add_modifier(Modifier::BOLD)),
-        "Stop" => ("◌", c(Color::Blue)),
-        _ => ("·", dim()),
-    }
-}
-
-fn event_text(e: &Event) -> String {
-    if let Some(b) = e.extra["blocked"].as_str() {
-        return format!("spawn blocked: {b}");
-    }
-    match e.event.as_str() {
-        "UserPromptSubmit" => {
-            if let Some(ns) = e.extra["notifications"].as_array() {
-                ns.iter()
-                    .map(|n| {
-                        format!(
-                            "task {} {}",
-                            short(n["task_id"].as_str().unwrap_or("?")),
-                            n["status"].as_str().unwrap_or("?")
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            } else {
-                e.extra["prompt"]
-                    .as_str()
-                    .map_or_else(|| "prompt".into(), |p| format!("“{p}”"))
-            }
-        }
-        "PostToolUseFailure" => format!(
-            "{} {}",
-            e.tool.as_deref().unwrap_or(""),
-            e.extra["error"].as_str().unwrap_or("")
-        ),
-        "Notification" => e.extra["message"].as_str().unwrap_or("").to_string(),
-        "SubagentStart" => "started".into(),
-        "SubagentStop" => "finished".into(),
-        "Stop" => "turn done".into(),
-        "SessionStart" => format!("session {}", e.label.as_deref().unwrap_or("start")),
-        "SessionEnd" => format!("session ended ({})", e.label.as_deref().unwrap_or("?")),
-        "PreCompact" => "compacting…".into(),
-        "PostCompact" => "compacted".into(),
-        _ => {
-            let t = e.tool.as_deref().unwrap_or("");
-            let l = e.label.as_deref().unwrap_or("");
-            format!("{t} {l}").trim().to_string()
-        }
-    }
-}
-
-fn draw_log(f: &mut Frame, app: &App, area: Rect) {
-    let kind = LOG_KINDS[app.log_kind];
-    let sel = app.selected_session().map(|s| s.id.clone());
-    let cwds: HashMap<&str, String> = app
-        .sessions
-        .iter()
-        .map(|s| (s.id.as_str(), format!("{}/", s.cwd)))
-        .collect();
-    let projects: HashMap<&str, &str> = app
-        .sessions
-        .iter()
-        .map(|s| (s.id.as_str(), project(&s.cwd)))
-        .collect();
-    let fl = app.filter.to_lowercase();
-    let h = area.height.saturating_sub(2) as usize;
-    let mut lines: Vec<Line> = app
-        .events
-        .iter()
-        .rev()
-        .filter(|e| e.event != "PostToolUse" || kind != "all") // ✓ lines halve the signal
-        .filter(|e| log_kind_ok(kind, e))
-        .filter(|e| !app.log_session_only || Some(&e.session_id) == sel.as_ref())
-        .filter(|e| {
-            fl.is_empty()
-                || e.event.to_lowercase().contains(&fl)
-                || projects
-                    .get(e.session_id.as_str())
-                    .is_some_and(|p| p.to_lowercase().contains(&fl))
-        })
-        .take(h)
-        .map(|e| {
-            let (g, gs) = glyph(e);
-            let who = match (&e.agent_id, e.agent_type.as_deref()) {
-                (Some(_), Some(t)) if !t.is_empty() => {
-                    Span::styled(format!("{t:<15.15} "), Style::new().fg(ACC2))
-                }
-                (Some(_), _) => Span::styled(format!("{:<15} ", "internal"), dim()),
-                _ => Span::styled(format!("{:<15} ", "main"), dim()),
-            };
-            let text = cwds
-                .get(e.session_id.as_str())
-                .map_or_else(|| event_text(e), |c| event_text(e).replace(c.as_str(), ""));
-            Line::from(vec![
-                Span::styled(format!("{} ", clock(e.ts)), dim()),
-                Span::styled("● ", Style::new().fg(scolor(&e.session_id))),
-                Span::styled(format!("{g} "), gs),
-                who,
-                Span::raw(text),
-            ])
-        })
-        .collect();
-    lines.reverse();
-    let mut right = String::from(" ");
-    if app.log_session_only {
-        right += "selected session · ";
-    }
-    if kind != "all" {
-        right += &format!("{kind} · ");
-    }
-    right += "f kind · t scope · l hide ";
-    let block = panel("STREAM").title(Line::from(Span::styled(right, dim())).right_aligned());
-    f.render_widget(Paragraph::new(lines).block(block), area);
-}
-
-fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
-    if app.editing {
-        let l = Line::from(vec![
-            Span::styled(
-                " / FILTER ",
-                Style::new()
-                    .fg(Color::Black)
-                    .bg(ACC)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(format!(" {}", app.filter)),
-            Span::styled("█", Style::new().fg(ACC)),
-            Span::styled("   enter apply · esc clear", dim()),
-        ]);
-        f.render_widget(Paragraph::new(l), area);
-        return;
-    }
-    if let Some((msg, at)) = &app.toast {
-        if app.now - at < 5_000 {
-            let l = Line::from(vec![
-                Span::styled(" ◈ ", Style::new().fg(Color::Black).bg(ACC2)),
-                Span::styled(format!(" {msg}"), bold(ACC2)),
-            ]);
-            f.render_widget(Paragraph::new(l), area);
-            return;
-        }
-    }
-    let keys = [
-        ("⏎", "detail"),
-        ("/", "filter"),
-        ("s", "all"),
-        ("b", "block spawns"),
-        ("e", "export"),
-        ("?", "help"),
-        ("q", "quit"),
-    ];
-    let mut spans = vec![];
-    for (k, d) in keys {
-        spans.push(Span::styled(
-            format!(" {k} "),
-            Style::new()
-                .fg(Color::Black)
-                .bg(ACC)
-                .add_modifier(Modifier::BOLD),
-        ));
-        spans.push(Span::styled(format!(" {d}  "), dim()));
-    }
-    f.render_widget(Paragraph::new(Line::from(spans)), area);
-}
-
-fn popup(area: Rect, pw: u16, ph: u16) -> Rect {
-    let w = area.width * pw / 100;
-    let h = area.height * ph / 100;
-    Rect::new(
-        area.x + (area.width - w) / 2,
-        area.y + (area.height - h) / 2,
-        w,
-        h,
-    )
-}
-
-fn kv(k: &str, v: impl Into<String>) -> Line<'static> {
-    Line::from(vec![
-        Span::styled(format!("{k:>14}  "), Style::new().fg(ACC)),
-        Span::raw(v.into()),
-    ])
-}
-
-/// Stacked composition bar: in, out, cache read, cache write.
-fn composition(t: &Totals, width: usize) -> Line<'static> {
-    let parts = [
-        (t.input, Color::Green, "in"),
-        (t.output, ACC2, "out"),
-        (t.cache_read, ACC, "cache r"),
-        (t.cache_write, Color::Blue, "cache w"),
-    ];
-    let total = t.total().max(1);
-    let mut spans = vec![Span::raw(format!("{:>16}", ""))];
-    let mut used = 0;
-    for (i, (v, c, _)) in parts.iter().enumerate() {
-        let mut w = (*v as f64 / total as f64 * width as f64).round() as usize;
-        if i == parts.len() - 1 {
-            w = width.saturating_sub(used);
-        }
-        let w = w.min(width - used);
-        used += w;
-        spans.push(Span::styled("█".repeat(w), Style::new().fg(*c)));
-    }
-    spans.push(Span::raw("  "));
-    for (v, c, l) in parts {
-        spans.push(Span::styled("■ ", Style::new().fg(c)));
-        spans.push(Span::styled(format!("{l} {}  ", human(v)), dim()));
-    }
-    Line::from(spans)
-}
-
-fn draw_detail(f: &mut Frame, app: &App) {
-    let Some(r) = app.selected_row() else {
-        return;
-    };
-    let s = &app.sessions[r.session];
-    let a = &r.agent;
-    let mut l: Vec<Line> = vec![];
-    let head = if r.master {
-        format!("◆ {} · main agent", project(&s.cwd))
-    } else {
-        format!("◇ {} · {}", a.agent_type, a.description)
-    };
-    l.push(Line::from(vec![
-        Span::styled(head, bold(ACC2)),
-        Span::raw("  "),
-        pill(a.status),
-    ]));
-    l.push(Line::raw(""));
-    let t = &r.totals;
-    l.push(composition(t, 40));
-    l.push(kv(
-        "total",
-        format!(
-            "{}   {} API turns · {} tool calls · {} compactions · est. {}",
-            human(t.total()),
-            t.turns,
-            t.tools,
-            t.compactions,
-            r.cost
-                .map_or_else(|| "— (no prices)".into(), |c| format!("${c:.4}"))
-        ),
-    ));
-    let window = app.cfg.context_window.max(1);
-    let pct = a.totals.context * 100 / window;
-    l.push(Line::from(vec![
-        Span::styled(format!("{:>14}  ", "context now"), Style::new().fg(ACC)),
-        Span::styled(
-            hbar(a.totals.context, window, 40),
-            Style::new().fg(if pct < 60 {
-                Color::Green
-            } else if pct < 85 {
-                Color::Yellow
-            } else {
-                Color::Red
-            }),
-        ),
-        Span::raw(format!("  {pct}% of {}", human(window))),
-    ]));
-    if r.master {
-        let own = &s.root.totals;
-        l.push(kv(
-            "main / subs",
-            format!(
-                "{} main · {} subagents",
-                human(own.total()),
-                human(t.total().saturating_sub(own.total()))
-            ),
-        ));
-    } else if let Some(rep) = a.reported.tokens {
-        l.push(kv(
-            "reported",
-            format!(
-                "{} (task-notification: final-turn context) vs {} cumulative from transcript",
-                human(rep),
-                human(t.total())
-            ),
-        ));
-    }
-    l.push(Line::raw(""));
-    l.push(kv("session", s.id.clone()));
-    if !r.master {
-        l.push(kv("agent id", a.id.clone()));
-        l.push(kv(
-            "tool_use_id",
-            a.tool_use_id.clone().unwrap_or_else(|| "—".into()),
-        ));
-        l.push(kv(
-            "linked by",
-            if a.linked_by.is_empty() {
-                "— (no Agent call seen)"
-            } else {
-                a.linked_by
-            },
-        ));
-    }
-    l.push(kv(
-        "model",
-        if t.model.is_empty() {
-            s.model.clone()
-        } else {
-            t.model.clone()
-        },
-    ));
-    l.push(kv("cwd", s.cwd.clone()));
-    l.push(kv(
-        "transcript",
-        a.transcript.clone().unwrap_or_else(|| "—".into()),
-    ));
-    if let Some(p) = &a.prompt {
-        l.push(kv("prompt", p.clone()));
-    }
-    if app.blocked.contains(&s.id) {
-        l.push(kv(
-            "spawn control",
-            "⊘ new subagents blocked from dashboard (b)",
-        ));
-    }
-    if a.blocked_spawns > 0 {
-        l.push(kv("blocked spawns", a.blocked_spawns.to_string()));
-    }
-    l.push(Line::raw(""));
-    l.push(Line::from(Span::styled("  ◢ TIMELINE", bold(ACC2))));
-    let mine: Vec<&Event> = app
-        .events
-        .iter()
-        .filter(|e| e.session_id == s.id)
-        .filter(|e| {
-            if r.master {
-                e.agent_id.is_none()
-            } else {
-                e.agent_id.as_deref() == Some(a.id.as_str())
-                    || (a.tool_use_id.is_some() && e.tool_use_id == a.tool_use_id)
-            }
-        })
-        .collect();
-    let area = popup(f.area(), 88, 86);
-    let room = (area.height as usize).saturating_sub(l.len() + 2);
-    let cwd = format!("{}/", s.cwd);
-    for e in mine.iter().skip(mine.len().saturating_sub(room)) {
-        let (g, gs) = glyph(e);
-        l.push(Line::from(vec![
-            Span::styled(format!("{:>14}  ", clock(e.ts)), dim()),
-            Span::styled(format!("{g} {:<18} ", e.event), gs),
-            Span::raw(event_text(e).replace(&cwd, "")),
-        ]));
-    }
-    f.render_widget(Clear, area);
-    f.render_widget(
-        Paragraph::new(l).wrap(Wrap { trim: false }).block(
-            panel("DETAIL").title(Line::from(Span::styled(" esc close ", dim())).right_aligned()),
-        ),
-        area,
-    );
-}
-
-fn draw_help(f: &mut Frame) {
-    let area = popup(f.area(), 64, 84);
-    let h = |t: &'static str| Line::from(Span::styled(t, bold(ACC2)));
-    let mut l = vec![h("  ◢ KEYS")];
-    for (k, d) in [
-        ("q / esc", "quit (or close popup)"),
-        ("↑ ↓ j k", "move · PgUp PgDn · g G top/bottom"),
-        ("enter", "details: exact tokens, ids, prompt, timeline"),
-        ("/", "filter sessions, agents and the stream"),
-        ("s", "show / hide ended and stale sessions"),
-        ("l", "show / hide the event stream"),
-        (
-            "f  t",
-            "stream kind (all, tools, agents, waits, errors, lifecycle) · scope",
-        ),
-        ("p", "pause / resume refresh"),
-        (
-            "e",
-            "export selected session to ~/.claude/agentdash/exports",
-        ),
-        ("b", "block / allow new subagents for the selected session"),
-    ] {
-        l.push(kv(k, d));
-    }
-    l.push(Line::raw(""));
-    l.push(h("  ◢ STATUS"));
-    for (st, d) in [
-        (Status::Running, "working (tool call or thinking)"),
-        (
-            Status::Idle,
-            "turn finished (Stop); +N = subagents still running",
-        ),
-        (Status::Waiting, "needs you: permission prompt or input"),
-        (Status::Compacting, "context compaction in progress"),
-        (Status::Done, "subagent finished (SubagentStop)"),
-        (Status::Failed, "launch failed, API error, or failed task"),
-        (Status::Ended, "session ended (SessionEnd)"),
-        (
-            Status::Stale,
-            "no events for stale_minutes and no SessionEnd",
-        ),
-    ] {
-        l.push(Line::from(vec![
-            Span::raw("  "),
-            pill(st),
-            Span::raw(format!("  {d}")),
-        ]));
-    }
-    l.push(Line::raw(""));
-    l.push(h("  ◢ READING THE ROWS"));
-    l.push(kv(
-        "activity",
-        "last 10 min, 20 s per cell: · alive  ▂▄▆█ tool calls  ▒ waiting on you",
-    ));
-    l.push(kv(
-        "tokens",
-        "bar scaled to the busiest row; main row = whole session",
-    ));
-    l.push(kv("context", "▰ = 20% of context_window (config.toml)"));
-    l.push(kv("◇ ⧗", "subagent · background subagent"));
-    l.push(kv(
-        "stream",
-        "▸ tool  ✖ failed  ⚠ needs you  ⇢⇠ subagent start/stop  ⟳ compact  ✎ prompt",
-    ));
-    f.render_widget(Clear, area);
-    f.render_widget(Paragraph::new(l).block(panel("HELP")), area);
-}
-
-pub fn run(db_path: PathBuf, cfg: Config) -> Result<()> {
-    if !db_path.exists() {
-        let _ = db::open_rw(&db_path);
-    }
+pub fn run(db_path: PathBuf, cfg: Config, registry: Option<PathBuf>) -> Result<()> {
+    let _ = db::open_rw(&db_path); // create it, or bring an older one up to date
     let mut app = App::new(db_path, cfg);
+    // a simulation has no registry, and nothing to ask about
+    app.claude = registry.is_some().then(|| "claude".into());
+    app.registry = registry;
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |i| {
+        capture(false);
+        hook(i);
+    }));
     let mut term = ratatui::init();
-    let res = (|| -> Result<()> {
-        let mut last: Option<Instant> = None;
-        loop {
-            if last.is_none_or(|t| t.elapsed() >= Duration::from_millis(1000)) {
-                app.refresh(now_ms());
-                last = Some(Instant::now());
-            }
-            term.draw(|f| draw(f, &mut app))?;
-            if event::poll(Duration::from_millis(200))? {
-                match event::read()? {
-                    CEvent::Key(k) if k.kind == KeyEventKind::Press => {
-                        if app.key(k) {
-                            break;
-                        }
-                        app.now = now_ms();
-                    }
-                    _ => {} // resize: next draw picks up the new size
-                }
-            }
-        }
-        Ok(())
-    })();
+    capture(true);
+    let res = main_loop(&mut app, &mut term);
+    capture(false);
     ratatui::restore();
     res
+}
+
+fn main_loop(app: &mut App, term: &mut ratatui::DefaultTerminal) -> Result<()> {
+    let mut last: Option<Instant> = None;
+    let mut title = String::new();
+    loop {
+        // the map moves: it needs fresher news and more pictures
+        let (news, frame) = if app.tab == Tab::Map {
+            (250, 50)
+        } else {
+            (500, 100)
+        };
+        if last.is_none_or(|t| t.elapsed() >= Duration::from_millis(news)) {
+            app.refresh(now_ms());
+            last = Some(Instant::now());
+            // visible from another tab
+            let (work, wait, _) = counts(app);
+            let t = match (wait, work) {
+                (0, 0) => "agentdash".to_string(),
+                (0, n) => format!("agentdash · {n} working"),
+                (n, _) => format!("⚠ {} · agentdash", needs(n)),
+            };
+            if t != title {
+                execute!(std::io::stdout(), SetTitle(&t))?;
+                title = t;
+            }
+        }
+        if app.take_bell() {
+            execute!(std::io::stdout(), ratatui::crossterm::style::Print('\u{7}'))?;
+        }
+        if !app.paused {
+            app.pass(now_ms());
+        }
+        app.look(now_ms());
+        term.draw(|f| draw(f, app))?;
+        // a paste or a spinning wheel arrives as many events: take them all, then draw once
+        let mut wait = Duration::from_millis(frame);
+        while event::poll(wait)? {
+            match event::read()? {
+                CEvent::Key(k) if k.kind != KeyEventKind::Release => {
+                    if app.key(k) {
+                        return Ok(());
+                    }
+                }
+                CEvent::Mouse(m) => app.mouse(m),
+                CEvent::Paste(s) => app.paste(s),
+                _ => {} // resize: the next draw picks up the new size
+            }
+            wait = Duration::ZERO;
+        }
+    }
 }

@@ -1,6 +1,7 @@
 //! Incremental transcript reader. The format is not a public API: every line is optional,
 //! anything unparseable is skipped.
 use crate::db;
+use crate::state::{Phase, PhaseKind};
 use chrono::DateTime;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,8 @@ pub struct Totals {
     pub cache_write: u64,
     /// input + cache_read + cache_write of the latest API response.
     pub context: u64,
+    /// Largest context seen.
+    pub peak: u64,
     pub model: String,
     pub tools: u64,
     pub turns: u64,
@@ -47,6 +50,14 @@ impl Totals {
 const RECENT: usize = 512;
 const KEEP_MINUTES: i64 = 26 * 60;
 
+pub fn millis(v: &Value) -> Option<i64> {
+    rfc3339(v["timestamp"].as_str()?)
+}
+
+pub fn rfc3339(s: &str) -> Option<i64> {
+    Some(DateTime::parse_from_rfc3339(s).ok()?.timestamp_millis())
+}
+
 /// Byte-offset tail of one transcript file plus its running totals.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -58,6 +69,7 @@ pub struct Tail {
     pub totals: Totals,
     /// Unix minute -> [input, output, cache_read, cache_write].
     pub minutes: BTreeMap<i64, [u64; 4]>,
+    pub phase: Phase,
 }
 
 impl Tail {
@@ -107,10 +119,33 @@ impl Tail {
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
             return;
         };
+        self.phase(&v);
         match v["type"].as_str() {
             Some("assistant") => self.assistant(&v),
             Some("system") if v["subtype"] == "compact_boundary" => self.totals.compactions += 1,
             _ => {}
+        }
+    }
+
+    fn phase(&mut self, v: &Value) {
+        let c = &v["message"]["content"];
+        let block = c.as_array().and_then(|b| b.last()).unwrap_or(&Value::Null);
+        let kind = match (v["type"].as_str(), block["type"].as_str()) {
+            (Some("assistant"), Some("thinking")) => PhaseKind::Thinking,
+            (Some("assistant"), Some("text")) => PhaseKind::Text,
+            (Some("assistant"), Some("tool_use")) => PhaseKind::Tool,
+            (Some("user"), Some("tool_result")) => PhaseKind::Result,
+            (Some("user"), b) => {
+                let t = if b == Some("text") { &block["text"] } else { c };
+                match t.as_str() {
+                    Some(t) if t.starts_with("[Request interrupted") => PhaseKind::Interrupted,
+                    _ => PhaseKind::Prompt,
+                }
+            }
+            _ => return,
+        };
+        if let Some(ts) = millis(v) {
+            self.phase = Phase { ts, kind };
         }
     }
 
@@ -138,6 +173,7 @@ impl Tail {
         let ctx = now[0] + now[2] + now[3];
         if ctx > 0 {
             self.totals.context = ctx;
+            self.totals.peak = self.totals.peak.max(ctx);
         }
         // One API response is written as several lines with the same id. Count each id once;
         // if a later line reports larger numbers (streaming), add only the difference.

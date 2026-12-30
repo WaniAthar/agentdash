@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-use agentdash::{config, db, extras, hook, install, simulate, tui};
+use agentdash::{config, db, extras, hook, inbox, install, simulate, tui};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
@@ -17,6 +17,8 @@ struct Cli {
 enum Cmd {
     /// Hook entry point (registered in settings.json for every event)
     Hook,
+    /// Second Stop hook: waits for a dashboard message and wakes the idle session with it
+    Wait,
     /// The dashboard (default)
     Tui {
         /// DB path (default: $AGENTDASH_DB or ~/.claude/agentdash/events.db)
@@ -80,8 +82,14 @@ fn main() {
 fn run(cli: Cli) -> anyhow::Result<i32> {
     match cli.cmd.unwrap_or(Cmd::Tui { db: None }) {
         Cmd::Hook => Ok(hook::main_entry()),
+        Cmd::Wait => Ok(inbox::wait_main()),
         Cmd::Tui { db: path } => {
-            tui::run(path.unwrap_or_else(db::path), config::load())?;
+            let sessions = db::home().join(".claude").join("sessions");
+            tui::run(
+                path.unwrap_or_else(db::path),
+                config::load(),
+                Some(sessions),
+            )?;
             Ok(0)
         }
         Cmd::Statusline => Ok(extras::statusline()),
@@ -114,7 +122,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
                 let (d2, dir2) = (dbp.clone(), dir.clone());
                 std::thread::spawn(move || simulate::live(&d2, &dir2, speed));
                 std::thread::sleep(std::time::Duration::from_millis(300));
-                tui::run(dbp, config::load())?;
+                tui::run(dbp, config::load(), None)?;
             }
             Ok(0)
         }

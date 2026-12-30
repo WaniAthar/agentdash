@@ -3,7 +3,8 @@ use crate::config;
 use crate::db::{self, Event};
 use crate::hook::now_ms;
 use crate::install::{self, EVENTS};
-use crate::state::{self, Session};
+use crate::live;
+use crate::state::{self, Ext, Session};
 use crate::transcript::{self, Tail, Totals};
 use crate::tui::human;
 use anyhow::{anyhow, Result};
@@ -15,7 +16,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-pub const TESTED_VERSION: &str = "2.1.335";
+pub const TESTED_VERSION: &str = "2.1.358";
 
 pub fn export_value(s: &Session, events: &[Event]) -> Value {
     json!({
@@ -75,7 +76,7 @@ pub fn export(prefix: &str) -> Result<()> {
         &evs,
         now_ms(),
         cfg.stale_minutes as i64 * 60_000,
-        &HashMap::new(),
+        &Ext::default(),
     );
     let mut totals: HashMap<String, Totals> = HashMap::new();
     for a in first.iter().flat_map(|s| s.root.walk()) {
@@ -85,7 +86,13 @@ pub fn export(prefix: &str) -> Result<()> {
             totals.insert(p.clone(), t.totals);
         }
     }
-    let s = state::build(&evs, now_ms(), cfg.stale_minutes as i64 * 60_000, &totals)
+    let x = Ext {
+        totals,
+        live: live::sessions(&db::home().join(".claude").join("sessions")),
+        window: cfg.context_window,
+        ..Default::default()
+    };
+    let s = state::build(&evs, now_ms(), cfg.stale_minutes as i64 * 60_000, &x)
         .into_iter()
         .next()
         .ok_or_else(|| anyhow!("empty session"))?;
@@ -165,10 +172,10 @@ pub fn doctor() -> Result<i32> {
             if ver == TESTED_VERSION {
                 r.ok(
                     true,
-                    format!("version {ver} (the version FINDINGS.md was captured on)"),
+                    format!("version {ver} (the version agentdash was verified on)"),
                 );
             } else {
-                r.warn(format!("version {ver}; agentdash was verified against {TESTED_VERSION}. Payload fields may differ: see docs/FINDINGS.md"));
+                r.warn(format!("version {ver}; agentdash was verified against {TESTED_VERSION}. Payload fields may differ: see docs/EDGE_CASES.md"));
             }
         }
         Err(_) => r.warn("`claude` not on PATH; cannot check version"),
@@ -194,20 +201,20 @@ pub fn doctor() -> Result<i32> {
                 continue;
             }
         };
-        let cmds = |ev: &str| -> Vec<String> {
+        let cmds = |ev: &str, sub: &str| -> Vec<String> {
             s["hooks"][ev]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .flat_map(|g| g["hooks"].as_array().into_iter().flatten())
                 .filter_map(|h| h["command"].as_str().map(String::from))
-                .filter(|c| c.contains("agentdash") && c.ends_with(" hook"))
+                .filter(|c| c.contains("agentdash") && c.ends_with(sub))
                 .collect()
         };
         let missing: Vec<&str> = EVENTS
             .iter()
             .copied()
-            .filter(|e| cmds(e).is_empty())
+            .filter(|e| cmds(e, " hook").is_empty())
             .collect();
         let any = missing.len() < EVENTS.len();
         if !any {
@@ -236,9 +243,12 @@ pub fn doctor() -> Result<i32> {
                 }
             ),
         );
+        if cmds("Stop", " wait").is_empty() {
+            r.warn("messages cannot wake idle sessions yet: re-run `agentdash install`");
+        }
         let stale: Vec<String> = EVENTS
             .iter()
-            .flat_map(|e| cmds(e))
+            .flat_map(|e| cmds(e, " hook"))
             .filter(|c| c != &want)
             .collect();
         r.ok(
@@ -334,8 +344,23 @@ pub fn doctor() -> Result<i32> {
         "p50 {p50:.1} ms · p95 {p95:.1} ms · max {:.1} ms",
         t[t.len() - 1]
     );
+    // Baseline: what any process costs to spawn here (endpoint security adds to every exec).
+    let mut floor = vec![];
+    for _ in 0..20 {
+        let s = Instant::now();
+        let _ = Command::new("/usr/bin/true").status();
+        floor.push(s.elapsed().as_secs_f64() * 1000.0);
+    }
+    floor.sort_by(|a, b| a.total_cmp(b));
+    let (f50, f95) = (pct(&floor, 0.5), pct(&floor, 0.95));
+    let msg = format!("{msg}   (spawn floor of /usr/bin/true: p50 {f50:.1} · p95 {f95:.1} ms)");
     if p95 < 10.0 {
         r.ok(true, msg)
+    } else if p95 - f95 < 10.0 {
+        r.ok(
+            true,
+            format!("{msg}; hook work above the spawn floor is under 10 ms"),
+        )
     } else {
         r.warn(format!("{msg} (target p95 < 10 ms)"))
     }

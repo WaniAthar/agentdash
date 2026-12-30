@@ -38,6 +38,12 @@ pub fn hook_command(bin: &str) -> String {
     format!("{} hook", quote(bin))
 }
 
+/// Runs beside the Stop hook in the background and wakes an idle session when a message
+/// is sent from the dashboard. See `inbox::wait_main`.
+pub fn wait_command(bin: &str) -> String {
+    format!("{} wait", quote(bin))
+}
+
 pub fn statusline_command(bin: &str) -> String {
     format!("{} statusline", quote(bin))
 }
@@ -46,11 +52,16 @@ fn is_ours(cmd: &str, sub: &str) -> bool {
     cmd.contains("agentdash") && cmd.trim_end().ends_with(sub)
 }
 
+fn our_hook(h: &Value) -> bool {
+    h["command"]
+        .as_str()
+        .is_some_and(|c| is_ours(c, " hook") || is_ours(c, " wait"))
+}
+
 fn ours_in_group(g: &Value) -> bool {
-    g["hooks"].as_array().is_some_and(|hs| {
-        hs.iter()
-            .any(|h| h["command"].as_str().is_some_and(|c| is_ours(c, " hook")))
-    })
+    g["hooks"]
+        .as_array()
+        .is_some_and(|hs| hs.iter().any(our_hook))
 }
 
 /// Remove agentdash entries; drop events/groups left empty by that, nothing else.
@@ -64,7 +75,7 @@ pub fn unmerge(mut s: Value) -> Value {
                         return true;
                     }
                     if let Some(hs) = g.get_mut("hooks").and_then(Value::as_array_mut) {
-                        hs.retain(|h| !h["command"].as_str().is_some_and(|c| is_ours(c, " hook")));
+                        hs.retain(|h| !our_hook(h));
                         return !hs.is_empty();
                     }
                     true
@@ -107,9 +118,15 @@ pub fn merge(s: Value, bin: &str, statusline: bool) -> (Value, Option<String>) {
         if !arr.is_array() {
             *arr = json!([]);
         }
-        arr.as_array_mut().expect("array").push(json!({
-            "hooks": [{"type": "command", "command": hook_command(bin), "timeout": 5}]
-        }));
+        let mut ours = vec![json!({"type": "command", "command": hook_command(bin), "timeout": 5})];
+        if *ev == "Stop" {
+            ours.push(json!({
+                "type": "command", "command": wait_command(bin), "asyncRewake": true, "timeout": 86400
+            }));
+        }
+        arr.as_array_mut()
+            .expect("array")
+            .push(json!({ "hooks": ours }));
     }
     let mut warn = None;
     if statusline {

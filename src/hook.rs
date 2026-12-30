@@ -1,8 +1,9 @@
-//! `agentdash hook`: stdin JSON -> one normalized row. Always exits 0 and prints nothing,
-//! except the opt-in spawn guards, which exit 2 with a reason on stderr.
+//! `agentdash hook`: stdin JSON -> one normalized row. Exits 0, except the opt-in spawn guards,
+//! which exit 2 with a reason on stderr. Prints nothing, except text for Claude: a short
+//! introduction at session start, and messages typed in the dashboard.
 use crate::db::{self, Event};
 use crate::redact::{clip, safe};
-use crate::{config, state, transcript};
+use crate::{config, inbox, state, transcript};
 use rusqlite::Connection;
 use serde_json::{json, Map, Value};
 use std::io::Read;
@@ -28,10 +29,49 @@ fn run() -> i32 {
     let Ok(v) = serde_json::from_str::<Value>(&s) else {
         return 0;
     };
+    // before the DB is even opened: a polling plugin can send several of these a second
+    if v["tool_use_id"]
+        .as_str()
+        .is_some_and(|id| id.starts_with(db::PLUGIN_CALL))
+    {
+        return 0;
+    }
     let Ok(conn) = db::open_rw(&db::path()) else {
         return 0;
     };
-    handle(&conn, &v, now_ms())
+    let now = now_ms();
+    let code = handle(&conn, &v, now);
+    if let Some(out) = deliver(&conn, &v, now) {
+        println!("{out}");
+    }
+    code
+}
+
+/// Messages from the dashboard ride on the events that can carry text to this agent.
+fn deliver(conn: &Connection, v: &Value, now: i64) -> Option<Value> {
+    let event = v["hook_event_name"].as_str()?;
+    let sid = v["session_id"].as_str()?;
+    let say = |text: String| json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}});
+    if event == "SessionStart" {
+        return Some(say(inbox::introduction(sid)));
+    }
+    if !matches!(
+        event,
+        "PostToolUse"
+            | "PostToolUseFailure"
+            | "UserPromptSubmit"
+            | "SubagentStart"
+            | "SubagentStop"
+            | "Stop"
+    ) || v["agent_type"] == ""
+        // the subagent is over: the main agent picks up what is left
+        || v["tool_name"] == "SubagentHandback"
+    {
+        return None;
+    }
+    let agent = v["agent_id"].as_str().filter(|a| !a.is_empty());
+    // SubagentStop is already recorded, so look past it by claiming as the agent itself
+    inbox::claim(conn, sid, agent, now).ok()?.map(say)
 }
 
 pub fn is_spawn(tool: Option<&str>) -> bool {
@@ -107,7 +147,7 @@ pub fn tool_label(tool: &str, i: &Value) -> Option<String> {
     s.filter(|s| !s.is_empty())
 }
 
-fn tag<'a>(s: &'a str, name: &str) -> Option<&'a str> {
+pub fn tag<'a>(s: &'a str, name: &str) -> Option<&'a str> {
     let open = format!("<{name}>");
     let start = s.find(&open)? + open.len();
     let end = s[start..].find(&format!("</{name}>"))? + start;
@@ -148,6 +188,12 @@ pub fn normalize(v: &Value, ts: i64, no_prompts: bool) -> Event {
             label = tool.as_deref().and_then(|t| tool_label(t, input));
             if let Some(d) = v["duration_ms"].as_u64() {
                 x.insert("duration_ms".into(), d.into());
+            }
+            // the agent's own words for a command: "Run the unit tests"
+            if let (Some("Bash" | "PowerShell" | "Monitor"), Some(d)) =
+                (tool.as_deref(), input["description"].as_str())
+            {
+                x.insert("about".into(), safe(d, 100).into());
             }
             if spawn && event == "PreToolUse" {
                 x.insert(

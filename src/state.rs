@@ -1,8 +1,9 @@
 //! Pure model: events + transcript totals -> sessions with an agent tree. No IO.
+use crate::activity;
 use crate::db::Event;
 use crate::hook::is_spawn;
 use crate::transcript::{subagent_path, Totals};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 
@@ -15,6 +16,8 @@ pub enum Status {
     Compacting,
     Done,
     Failed,
+    /// Killed or interrupted by the user.
+    Stopped,
     Ended,
     Stale,
 }
@@ -28,6 +31,7 @@ impl Status {
             Status::Compacting => "compacting",
             Status::Done => "done",
             Status::Failed => "failed",
+            Status::Stopped => "stopped",
             Status::Ended => "ended",
             Status::Stale => "stale",
         }
@@ -62,7 +66,14 @@ pub struct Agent {
     pub description: String,
     pub prompt: Option<String>,
     pub status: Status,
+    /// What it is doing right now, in plain words.
     pub doing: String,
+    /// Since when.
+    pub since: i64,
+    /// Tool calls running at this moment.
+    pub in_flight: usize,
+    /// Things worth a look: repeated failures, context nearly full, a very long step.
+    pub alerts: Vec<String>,
     /// Tool calls seen by hooks.
     pub tools: u64,
     pub started: i64,
@@ -89,6 +100,9 @@ impl Agent {
             prompt: None,
             status: Status::Running,
             doing: String::new(),
+            since: ts,
+            in_flight: 0,
+            alerts: vec![],
             tools: 0,
             started: ts,
             last: ts,
@@ -118,6 +132,9 @@ impl Agent {
 #[derive(Debug, Clone, Serialize)]
 pub struct Session {
     pub id: String,
+    pub name: Option<String>,
+    /// What to call it when its folder is not enough. Empty otherwise.
+    pub label: String,
     pub cwd: String,
     pub model: String,
     pub last: i64,
@@ -155,64 +172,237 @@ struct Launch {
     ts: i64,
     agent: Option<String>,
     failed: bool,
+    /// Its turn is over, so if no agent ever showed up, none will.
+    over: bool,
 }
 
-fn doing(e: &Event) -> String {
-    let tool = e.tool.as_deref().unwrap_or("?");
-    let tool = match tool.strip_prefix("mcp__") {
-        Some(rest) => rest.replacen("__", ":", 1),
-        None => tool.to_string(),
-    };
-    match &e.label {
-        Some(l) => format!("{tool} {l}"),
-        None => tool,
+/// What the last transcript line was: fills the gap between two hook events.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PhaseKind {
+    #[default]
+    None,
+    Prompt,
+    Thinking,
+    Text,
+    Tool,
+    Result,
+    Interrupted,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Phase {
+    pub ts: i64,
+    pub kind: PhaseKind,
+}
+
+/// A session's process, from Claude Code's own registry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Proc {
+    pub alive: bool,
+    pub busy: Option<bool>,
+    /// When `busy` last changed.
+    pub since: i64,
+    pub name: Option<String>,
+    pub cwd: String,
+}
+
+/// Everything known beyond the hook events. All optional.
+#[derive(Debug, Clone, Default)]
+pub struct Ext {
+    /// Transcript path -> token totals.
+    pub totals: HashMap<String, Totals>,
+    /// Transcript path -> last line.
+    pub phases: HashMap<String, Phase>,
+    /// Session id -> process.
+    pub live: HashMap<String, Proc>,
+    /// Agent id -> tool_use_id of the call that launched it.
+    pub links: HashMap<String, String>,
+    /// Context window for the "context nearly full" alert (0 = off).
+    pub window: u64,
+}
+
+/// ponytail: a session that has held more than the configured window must be on a 1M
+/// model. Below that we cannot tell; set `context_window` in config.toml if it matters.
+pub fn window_for(t: &Totals, configured: u64) -> u64 {
+    if t.peak > configured {
+        configured.max(1_000_000)
+    } else {
+        configured
     }
 }
 
-pub fn build(
-    events: &[Event],
-    now: i64,
-    stale_ms: i64,
-    totals: &HashMap<String, Totals>,
-) -> Vec<Session> {
+struct Call {
+    id: String,
+    tool: String,
+    label: Option<String>,
+    about: Option<String>,
+    ts: i64,
+}
+
+impl Call {
+    fn new(e: &Event) -> Call {
+        Call {
+            id: e.tool_use_id.clone().unwrap_or_default(),
+            tool: e.tool.clone().unwrap_or_default(),
+            label: e.label.clone(),
+            about: e.extra["about"].as_str().map(String::from),
+            ts: e.ts,
+        }
+    }
+    fn same(&self, e: &Event) -> bool {
+        Some(self.tool.as_str()) == e.tool.as_deref() && self.label == e.label
+    }
+    /// What it does, in the agent's words if it gave any.
+    fn text(&self) -> String {
+        let d = activity::tool(&self.tool, self.label.as_deref());
+        match self.about.as_deref().filter(|a| !a.is_empty()) {
+            Some(a) => format!("{}: {a}", d.verb),
+            None => d.text(),
+        }
+    }
+    /// What it really is: for anything you are asked to approve.
+    fn exact(&self) -> String {
+        activity::tool(&self.tool, self.label.as_deref()).text()
+    }
+}
+
+/// An agent plus what is only needed while folding its events.
+struct Work {
+    a: Agent,
+    calls: Vec<Call>,
+    /// Open questions to the user: permission prompts, AskUserQuestion, plans.
+    asks: Vec<Call>,
+    /// Last event that started work (prompt or tool call).
+    started: i64,
+    before_compact: Option<Status>,
+    /// Same call failing over and over.
+    failing: (String, u32),
+}
+
+impl Work {
+    fn new(a: Agent) -> Work {
+        Work {
+            started: a.started,
+            a,
+            calls: vec![],
+            asks: vec![],
+            before_compact: None,
+            failing: Default::default(),
+        }
+    }
+    fn set(&mut self, st: Status, ts: i64) {
+        self.a.status = st;
+        self.a.since = ts;
+        self.a.doing.clear();
+        if st != Status::Running {
+            self.calls.clear();
+            self.asks.clear();
+        }
+        self.a.ended = matches!(
+            st,
+            Status::Done | Status::Failed | Status::Stopped | Status::Ended
+        )
+        .then_some(ts);
+    }
+    fn live(&self) -> bool {
+        self.a.status.live()
+    }
+
+    /// Final wording, once every hint has been applied.
+    fn describe(&mut self, cwd: &str, phase: Option<&Phase>, now: i64) {
+        let a = &mut self.a;
+        a.in_flight = self.calls.len();
+        if a.status == Status::Running && !self.asks.is_empty() {
+            a.status = Status::Waiting;
+        }
+        let text = match a.status {
+            Status::Running => {
+                if let Some(c) = self.calls.last() {
+                    a.since = c.ts;
+                    let more = self.calls.len() - 1;
+                    let more = if more > 0 {
+                        format!(" +{more}")
+                    } else {
+                        String::new()
+                    };
+                    c.text() + &more
+                } else if phase.is_some_and(|p| p.kind == PhaseKind::Text && p.ts >= a.since) {
+                    "Writing a reply".into()
+                } else {
+                    "Thinking".into()
+                }
+            }
+            Status::Waiting => {
+                let q = &self.asks[0];
+                a.since = q.ts;
+                match q.tool.as_str() {
+                    "AskUserQuestion" | "ExitPlanMode" => q.text(),
+                    "" => q.label.clone().unwrap_or_default(),
+                    _ => format!("Needs your approval: {}", q.exact()),
+                }
+            }
+            Status::Compacting => "Compacting its context".into(),
+            Status::Idle => "Your turn".into(),
+            Status::Done => "Finished".into(),
+            Status::Failed => "Failed".into(),
+            Status::Stopped => "Stopped".into(),
+            Status::Ended => "Ended".into(),
+            Status::Stale => "No signal".into(),
+        };
+        if a.doing.is_empty() {
+            a.doing = text.replace(&format!("{cwd}/"), "");
+        }
+        if self.failing.1 >= 3 && !matches!(a.status, Status::Ended | Status::Stale) {
+            let (what, n) = &self.failing;
+            let what = what.replace(&format!("{cwd}/"), "");
+            a.alerts.push(format!("failed {n} times in a row: {what}"));
+        }
+        let mins = (now - a.since) / 60_000;
+        if a.status == Status::Running && !self.calls.is_empty() && mins >= 10 {
+            a.alerts.push(format!("same step for {mins}m"));
+        }
+        if a.blocked_spawns > 0 && a.status.live() {
+            a.alerts
+                .push(format!("{} agent launches blocked", a.blocked_spawns));
+        }
+    }
+}
+
+pub fn build(events: &[Event], now: i64, stale_ms: i64, x: &Ext) -> Vec<Session> {
     let mut by: BTreeMap<&str, Vec<&Event>> = BTreeMap::new();
     for e in events {
         by.entry(e.session_id.as_str()).or_default().push(e);
     }
     let mut v: Vec<Session> = by
         .into_iter()
-        .map(|(sid, evs)| session(sid, &evs, now, stale_ms, totals))
+        .map(|(sid, evs)| session(sid, &evs, now, stale_ms, x))
         .collect();
-    let rank = |s: &Session| match s.root.status {
-        st if st.live() => 0,
-        Status::Idle => 1,
-        _ => 2,
-    };
-    v.sort_by(|a, b| rank(a).cmp(&rank(b)).then(b.last.cmp(&a.last)));
+    // Open sessions keep their place (oldest first) so rows never swap under the pointer;
+    // finished ones sink, most recent first.
+    v.sort_by_key(|s| {
+        if matches!(s.root.status, Status::Ended | Status::Stale) {
+            (1, -s.last)
+        } else {
+            (0, s.root.started)
+        }
+    });
     v
 }
 
 /// Running/waiting subagents in one session's events (used by the max-parallel guard).
 pub fn running_subagents(events: &[Event], now: i64, stale_ms: i64) -> usize {
-    build(events, now, stale_ms, &HashMap::new())
+    build(events, now, stale_ms, &Ext::default())
         .iter()
         .map(Session::running_subagents)
         .sum()
 }
 
-fn session(
-    sid: &str,
-    evs: &[&Event],
-    now: i64,
-    stale_ms: i64,
-    totals: &HashMap<String, Totals>,
-) -> Session {
-    let mut master = Agent::new(sid, Kind::Master, evs[0].ts);
-    master.agent_type = "main".into();
-    let mut agents: Vec<Agent> = vec![];
+fn session(sid: &str, evs: &[&Event], now: i64, stale_ms: i64, ext: &Ext) -> Session {
+    let mut master = Work::new(Agent::new(sid, Kind::Master, evs[0].ts));
+    master.a.agent_type = "main".into();
+    let mut agents: Vec<Work> = vec![];
     let mut index: HashMap<String, usize> = HashMap::new();
     let mut launches: Vec<Launch> = vec![];
-    let mut notes: Vec<Value> = vec![];
     let (mut cwd, mut model, mut last) = (String::new(), String::new(), 0i64);
 
     for e in evs {
@@ -220,16 +410,17 @@ fn session(
         if let Some(c) = &e.cwd {
             cwd.clone_from(c);
         }
-        if master.transcript.is_none() {
-            master.transcript.clone_from(&e.transcript);
+        if master.a.transcript.is_none() {
+            master.a.transcript.clone_from(&e.transcript);
         }
         let x = &e.extra;
         let ai = e.agent_id.as_ref().map(|id| {
             *index.entry(id.clone()).or_insert_with(|| {
                 let internal = e.agent_type.as_deref() == Some("");
-                let mut a = Agent::new(id, if internal { Kind::Internal } else { Kind::Sub }, e.ts);
+                let kind = if internal { Kind::Internal } else { Kind::Sub };
+                let mut a = Agent::new(id, kind, e.ts);
                 a.agent_type = e.agent_type.clone().unwrap_or_default();
-                agents.push(a);
+                agents.push(Work::new(a));
                 agents.len() - 1
             })
         });
@@ -237,163 +428,194 @@ fn session(
             Some(i) => &mut agents[i],
             None => &mut master,
         };
-        t.last = t.last.max(e.ts);
-        if t.agent_type.is_empty() {
+        t.a.last = t.a.last.max(e.ts);
+        if t.a.agent_type.is_empty() {
             if let Some(ty) = e.agent_type.as_deref().filter(|s| !s.is_empty()) {
-                t.agent_type = ty.into();
-                t.kind = Kind::Sub;
+                t.a.agent_type = ty.into();
+                t.a.kind = Kind::Sub;
             }
         }
         let spawn = is_spawn(e.tool.as_deref());
         match e.event.as_str() {
             "SessionStart" => {
-                t.status = Status::Idle;
                 if let Some(m) = x["model"].as_str() {
                     model = m.into();
+                }
+                // "compact" fires in the middle of a running session
+                if e.label.as_deref() != Some("compact") {
+                    t.set(Status::Idle, e.ts);
                 }
             }
             "UserPromptSubmit" => {
                 if let Some(ns) = x["notifications"].as_array() {
-                    notes.extend(ns.iter().cloned());
+                    for n in ns {
+                        let i = n["task_id"].as_str().and_then(|id| index.get(id));
+                        if let Some(&i) = i {
+                            notify(&mut agents[i], n, e.ts);
+                        }
+                    }
+                } else if crate::calls::typed(e) {
+                    master.calls.clear();
+                    master.asks.clear();
+                    launches.iter_mut().for_each(|l| l.over = true);
                 }
-                master.status = Status::Running;
-                master.doing.clear();
+                master.set(Status::Running, e.ts);
+                master.started = e.ts;
             }
             "PreToolUse" => {
-                t.tools += 1;
-                t.status = Status::Running;
-                t.doing = doing(e);
-                if spawn {
-                    if x.get("blocked").is_some() {
-                        t.blocked_spawns += 1;
-                        t.doing = format!("⛔ spawn blocked: {}", e.label.as_deref().unwrap_or(""));
-                    } else if let Some(id) = &e.tool_use_id {
-                        launches.push(Launch {
-                            tool_use_id: id.clone(),
-                            parent: e.agent_id.clone(),
-                            subagent_type: x["subagent_type"].as_str().unwrap_or("").into(),
-                            description: x["description"].as_str().unwrap_or("").into(),
-                            prompt: x["prompt"].as_str().map(String::from),
-                            background: x["background"].as_bool().unwrap_or(false),
-                            ts: e.ts,
-                            agent: None,
-                            failed: false,
-                        });
-                    }
+                t.a.tools += 1;
+                t.started = e.ts;
+                t.set(Status::Running, e.ts);
+                if spawn && x.get("blocked").is_some() {
+                    t.a.blocked_spawns += 1;
+                    continue;
+                }
+                t.calls.push(Call::new(e));
+                if matches!(e.tool.as_deref(), Some("AskUserQuestion" | "ExitPlanMode")) {
+                    t.asks.push(Call::new(e));
+                }
+                if let (true, Some(id)) = (spawn, &e.tool_use_id) {
+                    launches.push(Launch {
+                        tool_use_id: id.clone(),
+                        parent: e.agent_id.clone(),
+                        subagent_type: x["subagent_type"].as_str().unwrap_or("").into(),
+                        description: x["description"].as_str().unwrap_or("").into(),
+                        prompt: x["prompt"].as_str().map(String::from),
+                        background: x["background"].as_bool().unwrap_or(false),
+                        ts: e.ts,
+                        agent: None,
+                        failed: false,
+                        over: false,
+                    });
                 }
             }
             "PermissionRequest" => {
-                t.status = Status::Waiting;
-                t.doing = format!("approve? {}", doing(e));
+                t.a.status = Status::Running; // becomes Waiting while an ask is open
+                if !t.asks.iter().any(|q| q.same(e)) {
+                    t.asks.push(Call::new(e));
+                }
             }
+            // idle_prompt is only a reminder that it is your turn
             "Notification" => {
-                if matches!(
-                    e.label.as_deref(),
-                    Some(
-                        "permission_prompt"
-                            | "idle_prompt"
-                            | "elicitation_dialog"
-                            | "elicitation_url_dialog"
-                            | "agent_needs_input"
-                    )
-                ) {
-                    master.status = Status::Waiting;
-                    if e.label.as_deref() == Some("idle_prompt") {
-                        master.doing = "waiting for input".into();
+                let says = match e.label.as_deref() {
+                    Some("permission_prompt") => "Needs your approval",
+                    Some("elicitation_dialog" | "elicitation_url_dialog" | "agent_needs_input") => {
+                        "Asking you for input"
                     }
+                    _ => continue,
+                };
+                if master.asks.is_empty() && agents.iter().all(|w| w.asks.is_empty()) {
+                    master.a.status = Status::Running;
+                    master.asks.push(Call {
+                        id: String::new(),
+                        tool: String::new(),
+                        label: Some(says.into()),
+                        about: None,
+                        ts: e.ts,
+                    });
                 }
             }
             "PostToolUse" | "PostToolUseFailure" | "PermissionDenied" => {
-                if t.status == Status::Waiting {
-                    t.status = Status::Running;
+                t.a.since = e.ts;
+                let ended = t
+                    .calls
+                    .iter()
+                    .position(|c| Some(&c.id) == e.tool_use_id.as_ref())
+                    .or_else(|| t.calls.iter().position(|c| c.same(e)));
+                if let Some(i) = ended {
+                    t.calls.remove(i);
                 }
-                t.doing.clear();
+                t.asks.retain(|q| !q.same(e) && !q.tool.is_empty());
+                if e.event == "PostToolUse" {
+                    t.failing = Default::default();
+                    // its last act: SubagentStop does not always follow
+                    if e.tool.as_deref() == Some("SubagentHandback") {
+                        t.set(Status::Done, e.ts);
+                    }
+                } else if e.event == "PostToolUseFailure" && x["interrupt"] != true {
+                    let what = e.label.clone().or(e.tool.clone()).unwrap_or_default();
+                    if t.failing.0 != what {
+                        t.failing = (what, 0);
+                    }
+                    t.failing.1 += 1;
+                }
                 let l = launches
                     .iter_mut()
                     .find(|l| Some(&l.tool_use_id) == e.tool_use_id.as_ref());
                 if let (true, Some(l)) = (spawn, l) {
-                    if e.event == "PostToolUse" {
-                        if let Some(aid) = x["agent"].as_str() {
-                            l.agent = Some(aid.to_string());
-                            let i = *index.entry(aid.to_string()).or_insert_with(|| {
-                                agents.push(Agent::new(aid, Kind::Sub, e.ts));
-                                agents.len() - 1
-                            });
-                            let a = &mut agents[i];
-                            if x["status"] == "completed" {
-                                a.status = Status::Done;
-                                a.ended = Some(e.ts);
-                                a.reported.tokens = x["total_tokens"].as_u64();
-                                a.reported.tool_uses = x["total_tool_uses"].as_u64();
-                                a.reported.duration_ms = x["total_duration_ms"].as_u64();
-                            }
+                    if e.event != "PostToolUse" {
+                        l.failed = true;
+                    } else if let Some(aid) = x["agent"].as_str() {
+                        l.agent = Some(aid.to_string());
+                        let i = *index.entry(aid.to_string()).or_insert_with(|| {
+                            agents.push(Work::new(Agent::new(aid, Kind::Sub, e.ts)));
+                            agents.len() - 1
+                        });
+                        if x["status"] == "completed" {
+                            let w = &mut agents[i];
+                            w.set(Status::Done, e.ts);
+                            w.a.reported.tokens = x["total_tokens"].as_u64();
+                            w.a.reported.tool_uses = x["total_tool_uses"].as_u64();
+                            w.a.reported.duration_ms = x["total_duration_ms"].as_u64();
                         }
                     } else {
-                        l.failed = true;
+                        l.over = true;
                     }
                 }
             }
             "SubagentStart" => {
-                t.status = Status::Running;
-                t.ended = None;
+                t.started = e.ts;
+                t.set(Status::Running, e.ts);
             }
             "SubagentStop" => {
-                if t.status != Status::Failed {
-                    t.status = Status::Done;
+                if !matches!(t.a.status, Status::Failed | Status::Stopped) {
+                    t.set(Status::Done, e.ts);
                 }
-                t.ended = Some(e.ts);
-                t.doing.clear();
                 if let Some(p) = x["agent_transcript"].as_str() {
-                    t.transcript = Some(p.into());
+                    t.a.transcript = Some(p.into());
                 }
             }
             "Stop" => {
-                master.status = Status::Idle;
-                master.doing.clear();
+                master.set(Status::Idle, e.ts);
+                launches.iter_mut().for_each(|l| l.over = true);
             }
             "StopFailure" => {
-                master.status = Status::Failed;
-                master.doing = format!("API error: {}", e.label.as_deref().unwrap_or("unknown"));
+                master.set(Status::Failed, e.ts);
+                master.a.doing = format!("API error: {}", e.label.as_deref().unwrap_or("unknown"));
             }
             "PreCompact" => {
-                master.status = Status::Compacting;
-                master.doing = "compacting context".into();
+                master.before_compact = Some(master.a.status);
+                master.set(Status::Compacting, e.ts);
             }
             "PostCompact" => {
-                master.status = Status::Idle;
-                master.doing.clear();
+                let st = master.before_compact.take().unwrap_or(Status::Idle);
+                master.set(st, e.ts);
             }
-            "SessionEnd" => {
-                master.status = Status::Ended;
-                master.ended = Some(e.ts);
-                master.doing.clear();
-            }
+            "SessionEnd" => master.set(Status::Ended, e.ts),
             _ => {}
         }
     }
 
-    for n in &notes {
-        let id = n["task_id"].as_str().unwrap_or("");
-        if let Some(&i) = index.get(id) {
-            let a = &mut agents[i];
-            a.reported.tokens = n["subagent_tokens"].as_u64().or(a.reported.tokens);
-            a.reported.tool_uses = n["tool_uses"].as_u64().or(a.reported.tool_uses);
-            a.reported.duration_ms = n["duration_ms"].as_u64().or(a.reported.duration_ms);
-            a.reported.status = n["status"].as_str().map(String::from);
-            if matches!(n["status"].as_str(), Some("failed" | "error" | "killed")) {
-                a.status = Status::Failed;
-            }
+    // Link launches to agents. Exact first (meta.json, or agentId from the Agent tool
+    // response); then the oldest unlinked launch of the same type.
+    for w in agents.iter_mut() {
+        let a = &mut w.a;
+        let by_meta = ext.links.get(&a.id);
+        if let Some(l) = launches
+            .iter_mut()
+            .find(|l| l.agent.as_ref() == Some(&a.id))
+        {
+            apply(a, l, "tool_response.agentId");
+        } else if let Some(l) = launches
+            .iter_mut()
+            .find(|l| Some(&l.tool_use_id) == by_meta)
+        {
+            l.agent = Some(a.id.clone());
+            apply(a, l, "meta.json");
         }
     }
-
-    // Link launches to agents. Exact (agentId from the Agent tool response) first; then, for
-    // payloads without it, the oldest unlinked launch of the same type and parent.
-    for l in &launches {
-        if let Some(i) = l.agent.as_ref().and_then(|id| index.get(id)) {
-            apply(&mut agents[*i], l, "tool_response.agentId");
-        }
-    }
-    for a in agents.iter_mut() {
+    for w in agents.iter_mut() {
+        let a = &mut w.a;
         if a.kind != Kind::Sub || a.tool_use_id.is_some() {
             continue;
         }
@@ -405,43 +627,104 @@ fn session(
             apply(a, l, "order+type (no agentId)");
         }
     }
-    for l in launches.iter().filter(|l| l.failed && l.agent.is_none()) {
-        let mut a = Agent::new(&l.tool_use_id, Kind::Sub, l.ts);
-        a.agent_type.clone_from(&l.subagent_type);
-        a.status = Status::Failed;
-        a.ended = Some(l.ts);
-        apply(&mut a, l, "launch failed");
-        agents.push(a);
+    // Launches without an agent: refused, or not started yet.
+    for l in launches.iter().filter(|l| l.agent.is_none()) {
+        if !l.failed && l.over {
+            continue;
+        }
+        let mut w = Work::new(Agent::new(&l.tool_use_id, Kind::Sub, l.ts));
+        w.a.agent_type.clone_from(&l.subagent_type);
+        if l.failed {
+            w.set(Status::Failed, l.ts);
+            w.a.doing = "Could not start".into();
+            apply(&mut w.a, l, "launch failed");
+        } else {
+            w.a.doing = "Starting".into();
+            apply(&mut w.a, l, "not started yet");
+        }
+        agents.push(w);
     }
 
-    for a in agents.iter_mut() {
-        if a.transcript.is_none() {
-            if let Some(main) = &master.transcript {
-                a.transcript = Some(subagent_path(main, sid, &a.id).to_string_lossy().into());
+    for w in agents.iter_mut() {
+        if w.a.transcript.is_none() && w.a.tool_use_id.as_ref() != Some(&w.a.id) {
+            if let Some(main) = &master.a.transcript {
+                let p = subagent_path(main, sid, &w.a.id);
+                w.a.transcript = Some(p.to_string_lossy().into());
             }
         }
     }
+    let phase = |a: &Agent| a.transcript.as_ref().and_then(|p| ext.phases.get(p));
 
-    let gone = master.status != Status::Ended && now - last > stale_ms;
-    if gone {
-        master.status = Status::Stale;
-    }
-    for a in agents.iter_mut() {
-        if matches!(a.status, Status::Running | Status::Waiting) {
-            if master.status == Status::Ended {
-                a.status = Status::Ended;
-            } else if gone {
-                a.status = Status::Stale;
-            }
-        }
-    }
-    let fill = |a: &mut Agent| {
-        if let Some(t) = a.transcript.as_ref().and_then(|p| totals.get(p)) {
-            a.totals = t.clone();
-        }
+    // Esc fires no hook: the transcript is the only witness.
+    let cut = |w: &Work| {
+        phase(&w.a)
+            .filter(|p| p.kind == PhaseKind::Interrupted && p.ts >= w.started && w.live())
+            .map(|p| p.ts)
     };
-    fill(&mut master);
-    agents.iter_mut().for_each(fill);
+    if let Some(ts) = cut(&master) {
+        master.set(Status::Idle, ts);
+        master.a.doing = "Interrupted, your turn".into();
+        for w in agents.iter_mut() {
+            if w.live() && !w.a.background && w.a.last <= ts {
+                w.set(Status::Stopped, ts);
+            }
+        }
+    }
+    for w in agents.iter_mut() {
+        if let Some(ts) = cut(w) {
+            w.set(Status::Stopped, ts);
+        }
+    }
+
+    let proc = ext.live.get(sid);
+    if let Some(p) = proc.filter(|p| p.alive) {
+        let newer = p.since > master.a.last;
+        match (p.busy, master.a.status) {
+            (Some(false), Status::Running) if newer && master.asks.is_empty() => {
+                master.set(Status::Idle, p.since);
+            }
+            // approved in the terminal; the tool has not finished yet
+            (Some(true), Status::Running) => master.asks.retain(|q| q.ts > p.since),
+            // woken without a prompt (a dashboard message, a background task)
+            (Some(true), Status::Idle) if newer => master.set(Status::Running, p.since),
+            _ => {}
+        }
+    }
+
+    let ended = master.a.status == Status::Ended;
+    let gone = !ended
+        && match proc {
+            Some(p) => !p.alive,
+            None => now - last > stale_ms,
+        };
+    if gone {
+        master.set(Status::Stale, last);
+    }
+    for w in agents.iter_mut().filter(|w| w.live()) {
+        let quiet = w.calls.is_empty() && now - w.a.last > stale_ms;
+        if ended {
+            w.set(Status::Ended, last);
+        } else if gone || quiet {
+            let t = w.a.last;
+            w.set(Status::Stale, t);
+        }
+    }
+
+    for w in agents.iter_mut().chain([&mut master]) {
+        let p = phase(&w.a).copied();
+        w.describe(&cwd, p.as_ref(), now);
+        if let Some(t) = w.a.transcript.as_ref().and_then(|p| ext.totals.get(p)) {
+            w.a.totals = t.clone();
+            let win = window_for(t, ext.window);
+            let pct = (t.context * 100).checked_div(win).unwrap_or(0);
+            let open = !matches!(w.a.status, Status::Ended | Status::Stale) && w.a.ended.is_none();
+            if pct >= 85 && open {
+                w.a.alerts.push(format!("context {pct}% full"));
+            }
+        }
+    }
+    let mut master = master.a;
+    let mut agents: Vec<Agent> = agents.into_iter().map(|w| w.a).collect();
     if model.is_empty() {
         model.clone_from(&master.totals.model);
     }
@@ -459,12 +742,35 @@ fn session(
     master.children = take_children(None, &mut agents);
     master.children.append(&mut agents); // anything left (cycles): flat under master
 
-    Session {
+    let mut s = Session {
+        label: String::new(),
         id: sid.to_string(),
+        name: proc.and_then(|p| p.name.clone()),
         cwd,
         model,
         last,
         root: master,
+    };
+    let n = s.running_subagents();
+    if s.root.status == Status::Idle && n > 0 {
+        s.root.doing = format!("Waiting for {n} agent{}", if n == 1 { "" } else { "s" });
+    }
+    s
+}
+
+/// A `<task-notification>`: how a background agent ended, and what it used.
+fn notify(w: &mut Work, n: &Value, ts: i64) {
+    let r = &mut w.a.reported;
+    r.tokens = n["subagent_tokens"].as_u64().or(r.tokens);
+    r.tool_uses = n["tool_uses"].as_u64().or(r.tool_uses);
+    r.duration_ms = n["duration_ms"].as_u64().or(r.duration_ms);
+    r.status = n["status"].as_str().map(String::from);
+    let ended = w.a.ended.unwrap_or(ts);
+    match n["status"].as_str() {
+        Some("failed" | "error") => w.set(Status::Failed, ended),
+        Some("killed" | "stopped" | "cancelled") => w.set(Status::Stopped, ended),
+        Some("completed") if w.live() => w.set(Status::Done, ended),
+        _ => {}
     }
 }
 
@@ -574,7 +880,7 @@ mod tests {
                 json!({"agent":"B","status":"async_launched"}),
             ),
         ];
-        let s = &build(&evs, 10, 1_000, &HashMap::new())[0];
+        let s = &build(&evs, 10, 1_000, &Ext::default())[0];
         assert_eq!(sub(s, "A").description, "first");
         assert_eq!(sub(s, "B").description, "second");
         assert_eq!(sub(s, "A").linked_by, "tool_response.agentId");
@@ -611,7 +917,7 @@ mod tests {
                 json!({}),
             ),
         ];
-        let s = &build(&evs, 10, 1_000, &HashMap::new())[0];
+        let s = &build(&evs, 10, 1_000, &Ext::default())[0];
         assert_eq!(sub(s, "X").description, "first");
         assert_eq!(sub(s, "Y").description, "third");
         assert_eq!(sub(s, "Z").description, "plan it");
@@ -683,7 +989,7 @@ mod tests {
             ev(9, "Stop", None, None, None, json!({})),
             ev(9, "SubagentStop", Some(("I", "")), None, None, json!({})),
         ];
-        let s = &build(&evs, 10, 1_000, &HashMap::new())[0];
+        let s = &build(&evs, 10, 1_000, &Ext::default())[0];
         assert_eq!(s.root.status, Status::Idle);
         assert_eq!(s.model, "claude-opus-5-5");
         let p = s.root.children.iter().find(|a| a.id == "P").unwrap();
@@ -692,7 +998,7 @@ mod tests {
         assert_eq!(sub(s, "I").kind, Kind::Internal);
         assert_eq!(s.running_subagents(), 2);
         // later: nothing for a long time -> stale, children stale too
-        let s = &build(&evs, 5_000, 1_000, &HashMap::new())[0];
+        let s = &build(&evs, 5_000, 1_000, &Ext::default())[0];
         assert_eq!(s.root.status, Status::Stale);
         assert_eq!(sub(s, "C").status, Status::Stale);
     }
@@ -718,7 +1024,7 @@ mod tests {
                 json!({"error":"x"}),
             ),
         ];
-        let s = &build(&evs, 4, 1_000, &HashMap::new())[0];
+        let s = &build(&evs, 4, 1_000, &Ext::default())[0];
         assert_eq!(s.root.blocked_spawns, 1);
         let f = sub(s, "T2");
         assert_eq!(

@@ -1,5 +1,6 @@
 //! SQLite storage. WAL + busy_timeout so many hook processes can write at once.
 use anyhow::Result;
+use rusqlite::config::DbConfig;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
 use serde_json::Value;
@@ -65,20 +66,38 @@ CREATE INDEX IF NOT EXISTS events_ts ON events(ts);
 CREATE INDEX IF NOT EXISTS events_session ON events(session_id, id);
 CREATE TABLE IF NOT EXISTS flags(session_id TEXT PRIMARY KEY, block_spawn INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS tails(path TEXT PRIMARY KEY, state TEXT NOT NULL);
-PRAGMA user_version = 1;
+CREATE TABLE IF NOT EXISTS messages(
+  id INTEGER PRIMARY KEY,
+  ts INTEGER NOT NULL,
+  session_id TEXT NOT NULL,
+  agent_id TEXT,
+  text TEXT NOT NULL,
+  via_main INTEGER NOT NULL DEFAULT 0,
+  delivered INTEGER
+);
+CREATE INDEX IF NOT EXISTS messages_session ON messages(session_id, id);
+CREATE TABLE IF NOT EXISTS waiters(session_id TEXT PRIMARY KEY, pid INTEGER NOT NULL);
+PRAGMA user_version = 2;
 ";
 
 pub fn open_rw(p: &Path) -> Result<Connection> {
-    ensure_private_file(p)?;
+    if !p.exists() {
+        ensure_private_file(p)?;
+    }
     let c = Connection::open(p)?;
     // ponytail: SQLite's busy handler is the retry-with-backoff; 250 ms then the hook drops the event.
     c.busy_timeout(Duration::from_millis(250))?;
     let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if v < 1 {
+    if v < 2 {
         c.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))?;
         c.execute_batch(SCHEMA)?;
     }
-    c.execute_batch("PRAGMA synchronous=NORMAL;")?;
+    // journal_size_limit: give a WAL that once grew large back to the disk at the next checkpoint.
+    c.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA journal_size_limit=16777216;")?;
+    // Each hook process is the last connection when it exits; by default SQLite then
+    // checkpoints, fsyncs and deletes the WAL on every single event (~15 ms on macOS).
+    // Regular auto-checkpoints (every 1000 pages) still run inside commits.
+    c.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     Ok(c)
 }
 
@@ -145,22 +164,38 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Event> {
 const COLS: &str =
     "id,ts,session_id,event,agent_id,agent_type,tool,tool_use_id,label,cwd,transcript,extra";
 
+/// Plugins can call MCP tools from their own UI (status panels poll them every few seconds).
+/// Those fire tool hooks too, but no agent asked for them.
+pub const PLUGIN_CALL: &str = "toolu_plugin_";
+const REAL: &str = "(tool_use_id IS NULL OR tool_use_id NOT LIKE 'toolu\\_plugin\\_%' ESCAPE '\\')";
+
 /// Events with id > `after`, but only for sessions that have any event at or after `min_ts`
-/// (so a session that started before the window still loads in full).
-pub fn load(c: &Connection, after: i64, min_ts: i64) -> Result<Vec<Event>> {
+/// (so a session that started before the window still loads in full). Also returns the
+/// highest id in the table: the cursor for the next call.
+pub fn load(c: &Connection, after: i64, min_ts: i64) -> Result<(Vec<Event>, i64)> {
+    let max: i64 = c.query_row("SELECT coalesce(max(id), 0) FROM events", [], |r| r.get(0))?;
+    if max == after {
+        return Ok((vec![], max));
+    }
+    // what is new speaks for its own session: only the first read has to look for the others
+    let active = match after {
+        0 => format!(
+            "session_id IN (SELECT DISTINCT session_id FROM events WHERE ts >= ?2 AND {REAL})"
+        ),
+        _ => "ts >= ?2".into(),
+    };
     let sql = format!(
-        "SELECT {COLS} FROM events WHERE id > ?1 AND session_id IN
-           (SELECT DISTINCT session_id FROM events WHERE ts >= ?2) ORDER BY id"
+        "SELECT {COLS} FROM events WHERE id > ?1 AND id <= ?3 AND {REAL} AND {active} ORDER BY id"
     );
     let mut st = c.prepare_cached(&sql)?;
     let v = st
-        .query_map(params![after, min_ts], row)?
+        .query_map(params![after, min_ts, max], row)?
         .collect::<rusqlite::Result<_>>()?;
-    Ok(v)
+    Ok((v, max))
 }
 
 pub fn load_session(c: &Connection, sid: &str) -> Result<Vec<Event>> {
-    let sql = format!("SELECT {COLS} FROM events WHERE session_id = ?1 ORDER BY id");
+    let sql = format!("SELECT {COLS} FROM events WHERE session_id = ?1 AND {REAL} ORDER BY id");
     let mut st = c.prepare_cached(&sql)?;
     let v = st.query_map([sid], row)?.collect::<rusqlite::Result<_>>()?;
     Ok(v)
@@ -177,6 +212,7 @@ pub fn find_session(c: &Connection, prefix: &str) -> Result<Option<String>> {
 }
 
 pub fn prune(c: &Connection, before_ts: i64) -> Result<usize> {
+    c.execute("DELETE FROM messages WHERE ts < ?1", [before_ts])?;
     Ok(c.execute("DELETE FROM events WHERE ts < ?1", [before_ts])?)
 }
 

@@ -16,6 +16,7 @@ dependencies = [
  "ratatui",
  "regex",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

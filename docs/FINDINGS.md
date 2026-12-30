@@ -1,5 +1,7 @@
 # FINDINGS: what Claude Code 2.1.335 actually sends
 
+What changed by 2.1.358 is listed at the top of [EDGE_CASES.md](EDGE_CASES.md).
+
 Captured 2026-12-03 from one probe session (`/tmp/agentdash-probe`, session `dff9f4da…`):
 3 Explore subagents in parallel, 1 general-purpose subagent with `run_in_background`,
 2 permission prompts, 1 failed tool in a subagent, 1 failed Bash on the master, a manual

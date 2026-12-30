@@ -8,43 +8,50 @@
 use regex::{Captures, Regex};
 use std::sync::OnceLock;
 
-struct Rules {
-    privkey: Regex,
-    jwt: Regex,
-    bearer: Regex,
-    prefixed: Regex,
-    flag: Regex,
-    kv: Regex,
-    userinfo: Regex,
-    vpa: Regex,
-    pan: Regex,
-    card: Regex,
-    aadhaar: Regex,
-    bank: Regex,
-    iban: Regex,
-}
-
-fn rules() -> &'static Rules {
-    static R: OnceLock<Rules> = OnceLock::new();
-    R.get_or_init(|| {
-        let re = |p: &str| Regex::new(p).expect("static regex");
-        Rules {
-            privkey: re(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(-----END [A-Z ]*PRIVATE KEY-----|$)"),
-            jwt: re(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
-            bearer: re(r"(?i)\b(bearer|basic|token)\s+[A-Za-z0-9._~+/=-]{12,}"),
-            prefixed: re(r"\b(sk-[A-Za-z0-9_-]{16,}|(sk|pk|rk)_(live|test)_[A-Za-z0-9]{10,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abpors]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|rzp_(live|test)_[A-Za-z0-9]{10,}|glpat-[A-Za-z0-9_-]{16,})"),
-            flag: re(r"(?i)(--?(?:api[_-]?key|token|password|passwd|secret|auth|key)[\s=]+)(\S{4,})"),
-            kv: re(r#"(?i)\b([A-Za-z0-9_.-]*(?:api[_-]?key|secret|token|passw(?:or)?d|pwd|credential|private[_-]?key|access[_-]?key|authorization)[A-Za-z0-9_.-]*)(\s*["']?\s*[:=]\s*["']?)([^\s"',;&]{4,})"#),
-            userinfo: re(r"(?i)\b([a-z][a-z0-9+.-]*://[^/\s:@]+):[^/\s@]+@"),
-            vpa: re(r"\b([A-Za-z0-9._-]{2,})@([A-Za-z]{2,})\b"),
-            pan: re(r"\b[A-Z]{3}[PCHFATBLJG][A-Z][0-9]{4}[A-Z]\b"),
-            card: re(r"\b[2-6](?:[ -]?\d){12,18}\b"),
-            aadhaar: re(r"\b[2-9]\d{3}[ -]?\d{4}[ -]?\d{4}\b"),
-            bank: re(r"(?i)\b(a/c|acc(?:ount)?|acct)(\s*(?:no\.?|number|num|#)?\s*[:=#-]?\s*)(\d{9,18})\b"),
-            iban: re(r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b"),
+// Each rule compiles on first use only, behind a cheap literal prefilter in `redact`:
+// the hook runs once per process, so compiling all rules up front costs ~5 ms per event.
+macro_rules! rule {
+    ($name:ident, $pat:expr) => {
+        fn $name() -> &'static Regex {
+            static R: OnceLock<Regex> = OnceLock::new();
+            R.get_or_init(|| Regex::new($pat).expect("static regex"))
         }
-    })
+    };
 }
+rule!(
+    privkey,
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(-----END [A-Z ]*PRIVATE KEY-----|$)"
+);
+rule!(
+    jwt,
+    r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+);
+rule!(
+    bearer,
+    r"(?i)\b(bearer|basic|token)\s+[A-Za-z0-9._~+/=-]{12,}"
+);
+rule!(
+    prefixed,
+    r"\b(sk-[A-Za-z0-9_-]{16,}|(sk|pk|rk)_(live|test)_[A-Za-z0-9]{10,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abpors]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|rzp_(live|test)_[A-Za-z0-9]{10,}|glpat-[A-Za-z0-9_-]{16,})"
+);
+rule!(
+    flag,
+    r"(?i)(--?(?:api[_-]?key|token|password|passwd|secret|auth|key)[\s=]+)(\S{4,})"
+);
+rule!(
+    kv,
+    r#"(?i)\b([A-Za-z0-9_.-]*(?:api[_-]?key|secret|token|passw(?:or)?d|pwd|credential|private[_-]?key|access[_-]?key|authorization)[A-Za-z0-9_.-]*)(\s*["']?\s*[:=]\s*["']?)([^\s"',;&]{4,})"#
+);
+rule!(userinfo, r"(?i)\b([a-z][a-z0-9+.-]*://[^/\s:@]+):[^/\s@]+@");
+rule!(vpa, r"\b([A-Za-z0-9._-]{2,})@([A-Za-z]{2,})\b");
+rule!(pan, r"\b[A-Z]{3}[PCHFATBLJG][A-Z][0-9]{4}[A-Z]\b");
+rule!(card, r"\b[2-6](?:[ -]?\d){12,18}\b");
+rule!(aadhaar, r"\b[2-9]\d{3}[ -]?\d{4}[ -]?\d{4}\b");
+rule!(
+    bank,
+    r"(?i)\b(a/c|acc(?:ount)?|acct)(\s*(?:no\.?|number|num|#)?\s*[:=#-]?\s*)(\d{9,18})\b"
+);
+rule!(iban, r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b");
 
 /// Common UPI handles. `ok*`, `pt*` and `wa*` prefixes cover the PSP families.
 const UPI: &[&str] = &[
@@ -168,50 +175,107 @@ pub fn redact(s: &str) -> String {
     if s.is_empty() {
         return String::new();
     }
-    let r = rules();
-    let mut s = r.privkey.replace_all(s, "<REDACTED:privkey>").into_owned();
-    s = r.jwt.replace_all(&s, "<REDACTED:jwt>").into_owned();
-    s = r.bearer.replace_all(&s, "$1 <REDACTED>").into_owned();
-    s = r.prefixed.replace_all(&s, "<REDACTED:key>").into_owned();
-    s = r.userinfo.replace_all(&s, "$1:<REDACTED>@").into_owned();
-    s = r.flag.replace_all(&s, "${1}<REDACTED>").into_owned();
-    s =
-        r.kv.replace_all(&s, |c: &Captures| {
-            if c[3].starts_with("<REDACTED") {
-                c[0].to_string()
-            } else {
-                format!("{}{}<REDACTED>", &c[1], &c[2])
-            }
-        })
-        .into_owned();
-    s = r
-        .card
-        .replace_all(&s, |c: &Captures| {
-            let d = digits(&c[0]);
-            if (13..=19).contains(&d.len()) && luhn(&d) {
-                "<REDACTED:card>".to_string()
-            } else {
-                c[0].to_string()
-            }
-        })
-        .into_owned();
-    s = r
-        .aadhaar
-        .replace_all(&s, |c: &Captures| {
-            if verhoeff(&digits(&c[0])) {
-                "<REDACTED:aadhaar>".to_string()
-            } else {
-                c[0].to_string()
-            }
-        })
-        .into_owned();
-    s = r.bank.replace_all(&s, "$1$2<REDACTED:acct>").into_owned();
-    s = r.iban.replace_all(&s, "<REDACTED:iban>").into_owned();
-    s = r.pan.replace_all(&s, "<REDACTED:pan>").into_owned();
+    // Prefilters: a rule only runs (and compiles) if its necessary literals are present.
+    let lower = s.to_ascii_lowercase();
+    let has = |k: &str| lower.contains(k);
+    let nd = s.bytes().filter(u8::is_ascii_digit).count();
+    let upper = s.bytes().any(|b| b.is_ascii_uppercase());
+    let kw = [
+        "key",
+        "token",
+        "passw",
+        "pwd",
+        "secret",
+        "auth",
+        "credential",
+    ]
+    .iter()
+    .any(|k| has(k));
+    let mut s = s.to_string();
+    let mut sub = |on: bool, re: fn() -> &'static Regex, with: &str| {
+        if on {
+            s = re().replace_all(&s, with).into_owned();
+        }
+    };
+    sub(lower.contains("private key"), privkey, "<REDACTED:privkey>");
+    sub(lower.contains("eyj"), jwt, "<REDACTED:jwt>");
+    sub(
+        has("bearer") || has("basic") || has("token"),
+        bearer,
+        "$1 <REDACTED>",
+    );
+    sub(
+        [
+            "sk-",
+            "sk_",
+            "pk_",
+            "rk_",
+            "gh",
+            "github_pat_",
+            "xox",
+            "akia",
+            "aiza",
+            "rzp_",
+            "glpat-",
+        ]
+        .iter()
+        .any(|k| has(k)),
+        prefixed,
+        "<REDACTED:key>",
+    );
+    sub(has("://") && has("@"), userinfo, "$1:<REDACTED>@");
+    sub(kw && has("-"), flag, "${1}<REDACTED>");
+    if kw && (has("=") || has(":")) {
+        s = kv()
+            .replace_all(&s, |c: &Captures| {
+                if c[3].starts_with("<REDACTED") {
+                    c[0].to_string()
+                } else {
+                    format!("{}{}<REDACTED>", &c[1], &c[2])
+                }
+            })
+            .into_owned();
+    }
+    if nd >= 12 {
+        s = card()
+            .replace_all(&s, |c: &Captures| {
+                let d = digits(&c[0]);
+                if (13..=19).contains(&d.len()) && luhn(&d) {
+                    "<REDACTED:card>".to_string()
+                } else {
+                    c[0].to_string()
+                }
+            })
+            .into_owned();
+        s = aadhaar()
+            .replace_all(&s, |c: &Captures| {
+                if verhoeff(&digits(&c[0])) {
+                    "<REDACTED:aadhaar>".to_string()
+                } else {
+                    c[0].to_string()
+                }
+            })
+            .into_owned();
+    }
+    let mut sub = |on: bool, re: fn() -> &'static Regex, with: &str| {
+        if on {
+            s = re().replace_all(&s, with).into_owned();
+        }
+    };
+    sub(
+        nd >= 9 && (has("a/c") || has("acc")),
+        bank,
+        "$1$2<REDACTED:acct>",
+    );
+    sub(nd >= 2 && upper, iban, "<REDACTED:iban>");
+    sub(nd >= 4 && upper, pan, "<REDACTED:pan>");
+    if !s.contains('@') {
+        return s;
+    }
     // VPA: only known UPI handles, and not an email (handle followed by '.').
     let mut out = String::with_capacity(s.len());
     let mut last = 0;
-    for c in r.vpa.captures_iter(&s) {
+    for c in vpa().captures_iter(&s) {
         let m = c.get(0).expect("match");
         if !s[m.end()..].starts_with('.') && is_upi(&c[2]) {
             out.push_str(&s[last..m.start()]);

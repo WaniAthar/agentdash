@@ -52,6 +52,8 @@ struct S {
 struct Scn {
     steps: Vec<Step>,
     n: u32,
+    /// Steps holding a `tool_use` block that the next tool call on that transcript fills in.
+    blank: Vec<(PathBuf, usize)>,
 }
 
 fn ms(s: f64) -> i64 {
@@ -93,6 +95,34 @@ impl Scn {
         let v = merge(Self::base(s, ev, agent), extra);
         self.hook(at, v);
     }
+    fn line(&mut self, at: f64, path: &Path, v: Value) {
+        self.steps.push(Step {
+            at: ms(at),
+            act: Act::Line(path.to_path_buf(), v),
+        });
+    }
+    fn prompt(&mut self, at: f64, s: &S, text: &str) {
+        self.ev(at, s, "UserPromptSubmit", None, json!({ "prompt": text }));
+        self.user(at, &s.tp, json!(text));
+    }
+    fn user(&mut self, at: f64, path: &Path, content: Value) {
+        let v = json!({"type": "user", "message": {"role": "user", "content": content}});
+        self.line(at, path, v);
+    }
+    /// The transcript side of a tool call.
+    fn call(&mut self, path: &Path, id: &str, tool: &str, input: &Value) {
+        if let Some(i) = self.blank.iter().position(|(p, _)| p == path) {
+            let (_, step) = self.blank.remove(i);
+            if let Act::Line(_, v) = &mut self.steps[step].act {
+                v["message"]["content"][0] =
+                    json!({"type": "tool_use", "id": id, "name": tool, "input": input});
+            }
+        }
+    }
+    fn result(&mut self, at: f64, path: &Path, id: &str, text: &str, err: bool) {
+        let b = json!({"type": "tool_result", "tool_use_id": id, "content": text, "is_error": err});
+        self.user(at, path, json!([b]));
+    }
     /// PreToolUse, then PostToolUse (or PostToolUseFailure) after `dur` seconds (None = still running).
     fn tool(
         &mut self,
@@ -107,7 +137,11 @@ impl Scn {
         let id = self.next("toolu_sim");
         let common = json!({"tool_name": tool, "tool_input": input, "tool_use_id": id});
         self.ev(at, s, "PreToolUse", agent, common.clone());
+        let path = agent.map_or_else(|| s.tp.clone(), |(a, _)| Self::sub_tp(s, a));
+        self.call(&path, &id, tool, &common["tool_input"]);
         if let Some(d) = dur {
+            let out = fail.map_or_else(|| sim_output(tool, &common["tool_input"]), String::from);
+            self.result(at + d, &path, &id, &out, fail.is_some());
             match fail {
                 None => self.ev(
                     at + d,
@@ -142,10 +176,13 @@ impl Scn {
     ) {
         let id = self.next("msg_sim");
         for b in blocks {
-            let content = if *b == "tool_use" {
-                json!([{"type": "tool_use", "id": self.next("toolu_tx"), "name": "Bash", "input": {}}])
-            } else {
-                json!([{"type": b}])
+            let content = match *b {
+                "tool_use" => {
+                    self.blank.push((path.to_path_buf(), self.steps.len()));
+                    json!([{"type": "tool_use", "id": self.next("toolu_tx"), "name": "Bash", "input": {}}])
+                }
+                "thinking" => json!([{"type": "thinking", "thinking": ""}]),
+                text => json!([{"type": "text", "text": text}]),
             };
             let mut line = json!({
                 "type": "assistant", "isSidechain": agent.is_some(),
@@ -172,6 +209,9 @@ impl Scn {
             None,
             json!({"tool_name": "Agent", "tool_input": input, "tool_use_id": id}),
         );
+        self.call(&s.tp, &id, "Agent", &input);
+        self.result(at + 0.02, &s.tp, &id, "Agent launched", false);
+        self.user(at, &Self::sub_tp(s, aid), json!(prompt));
         self.ev(at + 0.01, s, "SubagentStart", Some((aid, ty)), json!({}));
         self.ev(
             at + 0.02,
@@ -212,6 +252,16 @@ impl Scn {
     }
 }
 
+fn sim_output(tool: &str, input: &Value) -> String {
+    match tool {
+        "Read" => "use crate::catalog::Batch;\n\npub fn merge(b: &Batch) -> Result<Report> {\n    let open = b.open_items()?;\n    match_all(open)\n}".into(),
+        "Grep" => format!("src/import/batch.rs:41: {}\nsrc/import/mod.rs:12", input["pattern"].as_str().unwrap_or("")),
+        "Glob" => "tests/merge_test.rs\ntests/batch_merge_test.rs".into(),
+        "WebFetch" => "Table partitioning splits one large table into smaller physical pieces.".into(),
+        _ => "Done".into(),
+    }
+}
+
 fn sess(dir: &Path, sid: &'static str, cwd: &'static str, model: &'static str) -> S {
     let slug = cwd.replace('/', "-");
     S {
@@ -226,6 +276,7 @@ fn scenario(dir: &Path) -> Vec<Step> {
     let mut c = Scn {
         steps: vec![],
         n: 0,
+        blank: vec![],
     };
     let a = sess(
         dir,
@@ -260,13 +311,7 @@ fn scenario(dir: &Path) -> Vec<Step> {
         None,
         json!({"source": "startup", "model": d.model}),
     );
-    c.ev(
-        -1490.0,
-        &d,
-        "UserPromptSubmit",
-        None,
-        json!({"prompt": "Summarise the packing checklist changes"}),
-    );
+    c.prompt(-1490.0, &d, "Summarise the packing checklist changes");
     c.asst(
         -1480.0,
         &d.tp,
@@ -290,7 +335,7 @@ fn scenario(dir: &Path) -> Vec<Step> {
         d.model,
         None,
         [2, 900, 20000, 1500],
-        &["text"],
+        &["The checklist now asks for a second address proof and drops the utility bill older than 3 months."],
     );
     c.ev(-1399.0, &d, "Stop", None, json!({"background_tasks": []}));
     c.ev(
@@ -309,12 +354,10 @@ fn scenario(dir: &Path) -> Vec<Step> {
         None,
         json!({"source": "startup", "model": k.model}),
     );
-    c.ev(
+    c.prompt(
         -1690.0,
         &k,
-        "UserPromptSubmit",
-        None,
-        json!({"prompt": "Why does the forecast cache miss at midnight UTC?"}),
+        "Why does the forecast cache miss at midnight UTC?",
     );
     c.asst(
         -1680.0,
@@ -351,7 +394,11 @@ fn scenario(dir: &Path) -> Vec<Step> {
         None,
         json!({"source": "startup", "model": a.model}),
     );
-    c.ev(2.0, &a, "UserPromptSubmit", None, json!({"prompt": "Refactor the recipe import job, add tests, and keep passwords out of the logs"}));
+    c.prompt(
+        2.0,
+        &a,
+        "Refactor the recipe import job, add tests, and keep passwords out of the logs",
+    );
     c.asst(
         4.0,
         &a.tp,
@@ -452,7 +499,7 @@ fn scenario(dir: &Path) -> Vec<Step> {
         a.model,
         Some(a1),
         [2, 380, 28349, 1900],
-        &["text"],
+        &["Import batches move through **upload**, `batch.rs`, then `index.rs`. Three modules are involved:\n- `import::batch`\n- `import::merge`\n- `search::index`"],
     );
     c.finish(30.0, &a, a1, "Explore", 30631, 2, 22.0, "completed");
     // a2: explorer that ends up waiting for permission
@@ -499,7 +546,8 @@ fn scenario(dir: &Path) -> Vec<Step> {
         [2, 60, 29199, 800],
         &["tool_use"],
     );
-    c.ev(165.0, &a, "PreToolUse", Some((a2, "Explore")), json!({"tool_name": "Bash", "tool_input": {"command": "cargo test merge -- --nocapture"}, "tool_use_id": "toolu_sim_wait"}));
+    let cmd = json!({"command": "cargo test merge -- --nocapture"});
+    c.tool(165.0, None, &a, Some((a2, "Explore")), "Bash", cmd, None);
     c.ev(165.1, &a, "PermissionRequest", Some((a2, "Explore")), json!({"tool_name": "Bash", "tool_input": {"command": "cargo test merge -- --nocapture"}}));
     // a3: long-running general-purpose agent
     let a3p = Scn::sub_tp(&a, a3);
@@ -566,7 +614,10 @@ fn scenario(dir: &Path) -> Vec<Step> {
         a.model,
         None,
         [2, 300, 28200, 4100],
-        &["text", "tool_use"],
+        &[
+            "The agents are looking around. Meanwhile I will run the full suite in the background.",
+            "tool_use",
+        ],
     );
     c.spawn(
         32.0,
@@ -621,7 +672,7 @@ fn scenario(dir: &Path) -> Vec<Step> {
         json!({"file_path": "/work/recipe-api/src/import/merge.rs"}),
         None,
     );
-    c.asst(59.0, &a.tp, a.model, None, [2, 260, 34600, 700], &["text"]);
+    c.asst(59.0, &a.tp, a.model, None, [2, 260, 34600, 700], &["The retry path is fixed. Two agents are still working on the migration plan and the tests."]);
     c.ev(
         60.0,
         &a,
@@ -636,12 +687,10 @@ fn scenario(dir: &Path) -> Vec<Step> {
         Some(("a5aa0000internal", "")),
         json!({"last_assistant_message": "Run the tests?"}),
     );
-    c.ev(
+    c.prompt(
         120.0,
         &a,
-        "UserPromptSubmit",
-        None,
-        json!({"prompt": "Also update the README section on import retries"}),
+        "Also update the README section on import retries",
     );
     c.asst(
         122.0,
@@ -686,12 +735,10 @@ fn scenario(dir: &Path) -> Vec<Step> {
         None,
         json!({"source": "resume", "model": b.model}),
     );
-    c.ev(
+    c.prompt(
         22.0,
         &b,
-        "UserPromptSubmit",
-        None,
-        json!({"prompt": "Add an album filter to the photo gallery"}),
+        "Add an album filter to the photo gallery",
     );
     c.asst(
         25.0,
@@ -744,7 +791,7 @@ fn scenario(dir: &Path) -> Vec<Step> {
         b.model,
         Some(b1),
         [2, 210, 18000, 2600],
-        &["text"],
+        &["The album API client lives in `src/api/albums/client.ts`. Tests mock it with `msw`."],
     );
     c.finish(55.0, &b, b1, "Explore", 20812, 1, 15.0, "completed");
     c.asst(
@@ -805,7 +852,8 @@ fn scenario(dir: &Path) -> Vec<Step> {
         [2, 1200, 39000, 2100],
         &["tool_use"],
     );
-    c.ev(130.0, &b, "PreToolUse", None, json!({"tool_name": "Write", "tool_input": {"file_path": "/work/photo-gallery/src/components/AlbumFilter.tsx"}, "tool_use_id": "toolu_sim_b_wait"}));
+    let file = json!({"file_path": "/work/photo-gallery/src/components/AlbumFilter.tsx", "content": "export function AlbumFilter() {\n  return <Select options={STATUSES} />;\n}"});
+    c.tool(130.0, None, &b, None, "Write", file, None);
     c.ev(130.1, &b, "PermissionRequest", None, json!({"tool_name": "Write", "tool_input": {"file_path": "/work/photo-gallery/src/components/AlbumFilter.tsx"}}));
     c.ev(136.0, &b, "Notification", None, json!({"notification_type": "permission_prompt", "message": "Claude needs your permission to use Write"}));
 

@@ -16,6 +16,8 @@ pub struct Config {
     pub stale_minutes: u64,
     pub context_window: u64,
     pub show_internal: bool,
+    /// Ring the terminal bell when an agent starts waiting for you.
+    pub bell: bool,
     pub guards: Guards,
     /// USD per million tokens, keyed by a substring of the model id (longest match wins).
     pub prices: BTreeMap<String, Price>,
@@ -28,6 +30,7 @@ impl Default for Config {
             stale_minutes: 15,
             context_window: 200_000,
             show_internal: false,
+            bell: true,
             guards: Guards::default(),
             prices: BTreeMap::new(),
         }
@@ -80,6 +83,7 @@ pub const TEMPLATE: &str = r#"# agentdash configuration. Every guard is OFF by d
 retention_days = 7        # SessionStart prunes events older than this (0 = keep forever)
 stale_minutes = 15        # no events for this long and no SessionEnd => "stale"
 context_window = 200000   # tokens; denominator of the Context % column
+bell = true               # ring the terminal bell when an agent starts waiting for you
 show_internal = false     # show Claude Code's internal agents (prompt suggestion, compaction)
 
 [guards]
