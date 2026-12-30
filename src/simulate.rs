@@ -548,7 +548,13 @@ fn scenario(dir: &Path) -> Vec<Step> {
     );
     let cmd = json!({"command": "cargo test merge -- --nocapture"});
     c.tool(165.0, None, &a, Some((a2, "Explore")), "Bash", cmd, None);
-    c.ev(165.1, &a, "PermissionRequest", Some((a2, "Explore")), json!({"tool_name": "Bash", "tool_input": {"command": "cargo test merge -- --nocapture"}}));
+    c.ev(
+        165.1,
+        &a,
+        "PermissionRequest",
+        Some((a2, "Explore")),
+        json!({"tool_name": "Bash", "tool_input": {"command": "cargo test merge -- --nocapture"}}),
+    );
     // a3: long-running general-purpose agent
     let a3p = Scn::sub_tp(&a, a3);
     for (i, t) in [11.0, 40.0, 75.0, 110.0, 150.0].iter().enumerate() {
@@ -654,7 +660,15 @@ fn scenario(dir: &Path) -> Vec<Step> {
         [2, 180, 32300, 900],
         &["tool_use"],
     );
-    c.tool(46.0, Some(6.0), &a, None, "Bash", json!({"command": "cargo clippy --all-targets -- -D warnings"}), Some("Exit code 101\nerror: unused variable: `batch_id` --> src/import/merge.rs:88:9"));
+    c.tool(
+        46.0,
+        Some(6.0),
+        &a,
+        None,
+        "Bash",
+        json!({"command": "cargo clippy --all-targets -- -D warnings"}),
+        Some("Exit code 101\nerror: unused variable: `batch_id` --> src/import/merge.rs:88:9"),
+    );
     c.asst(
         55.0,
         &a.tp,
@@ -735,11 +749,7 @@ fn scenario(dir: &Path) -> Vec<Step> {
         None,
         json!({"source": "resume", "model": b.model}),
     );
-    c.prompt(
-        22.0,
-        &b,
-        "Add an album filter to the photo gallery",
-    );
+    c.prompt(22.0, &b, "Add an album filter to the photo gallery");
     c.asst(
         25.0,
         &b.tp,

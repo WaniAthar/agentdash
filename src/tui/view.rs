@@ -1141,13 +1141,10 @@ pub(super) fn draw_help(f: &mut Frame) {
                 "point",
                 "what it is, who uses it, how long it usually takes",
             ),
-            (
-                "click",
-                "an agent to talk, a tool for its calls, You for your requests",
-            ),
+            ("click", "an agent to talk, a tool or You for the calls"),
             (
                 "timeline",
-                "click or drag to go back in time, wheel to zoom, wheel over the names to scroll",
+                "click or drag: back in time, wheel: zoom, scroll names",
             ),
             ("tab", "next session"),
             ("t", "through the tools, ↑↓ enter to see a moment"),
@@ -1217,7 +1214,7 @@ pub(super) fn draw_help(f: &mut Frame) {
     }
     l.push(Line::raw(""));
     l.push(Line::styled(
-        "To select text with the mouse, hold option (macOS) or shift while dragging.",
+        "To select text, hold option (macOS) or shift and drag.",
         dim(),
     ));
     popup(f, "Help", l, 78);

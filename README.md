@@ -6,23 +6,102 @@ Claude Code is a conversation, and a conversation is one column of text. The wor
 agent reads files, another runs the tests, a third has been waiting four minutes for you to
 say yes. agentdash shows all of it at once, and lets you step in.
 
-![20 agents at work on the map](docs/map.png)
+![20 agents working in parallel on the map](docs/screens/many.png)
 
-## What it does
+- [A tour](#a-tour)
+- [Install](#install)
+- [Keys](#keys)
+- [With and without Rex](#with-and-without-rex)
+- [Settings](#settings)
+- [Your data](#your-data)
 
-- **Map.** The main agent in the middle, its subagents around it, and the tools they use:
-  files, web, search, tests, shell, git. A line lights up when an agent uses one. Every agent
-  says in plain words what it is doing.
-- **Waiting on.** One line says what is holding things up, and how long that usually takes.
-- **Needs you.** A permission or a question turns yellow and rings the bell.
-- **Replay.** Drag the timeline, or press `r` to watch your last request again.
-- **Chat.** Click an agent to read its conversation and send it a message.
-- **Commands.** Type `/` for Claude Code's own commands. The list comes from the version you
-  have installed, so it changes when Claude Code does.
-- **Usage.** What is left of your plan, whether your pace will last, and which request used
-  the most.
+## A tour
 
-![An agent's conversation next to the map](docs/chat.png)
+All sessions in these pictures are made up.
+
+### One agent
+
+The main agent is in the middle, with the tools it can use around it: files, web, search,
+tests, shell, git. A line lights up when it uses one, and it says in plain words what it is
+doing. The line under the map says what everything is waiting for.
+
+![A single agent running tests](docs/screens/one.png)
+
+### Many agents in parallel
+
+Subagents appear around the main agent, up to 24 with their names and 56 in all. They leave a
+few seconds after they finish, so there is room for new ones. The timeline shows the ones at
+work, and `T` makes it bigger and brings the finished ones back.
+
+![The bigger timeline with 20 agents](docs/screens/timeline.png)
+
+### Point at anything
+
+Point at an agent or a tool to see what it is, who is using it and for how long. The rest of
+the map steps back.
+
+![Details of the running tests](docs/screens/hover.png)
+
+Click a tool for everything it was used for, such as every file that was read or changed.
+Click an entry to go to that moment.
+
+![Every file the agents touched](docs/screens/tool.png)
+
+### Go back in time
+
+Drag the timeline or press `←`, and the map shows that moment. `r` replays your last request.
+
+![The map as it was 30 seconds ago](docs/screens/replay.png)
+
+### Talk to an agent
+
+Click an agent to read its conversation and send it a message, subagents included.
+
+![An agent's conversation next to the map](docs/screens/chat.png)
+
+### Claude Code, without leaving agentdash
+
+Type `/` for Claude Code's own commands. The list comes from the version you have installed, so
+it changes when Claude Code does. This part needs the [Rex](#with-and-without-rex) terminal.
+
+![The menu with Claude Code's commands](docs/screens/commands.png)
+
+A command that opens something, like `/model`, opens it right here.
+
+![Claude Code's model picker inside agentdash](docs/screens/model.png)
+
+When an agent needs your permission, the map turns yellow and the bell rings. `a` lets you
+answer on the spot.
+
+![Answering a permission question inside agentdash](docs/screens/question.png)
+
+### Usage
+
+What is left of your plan, whether your pace will last until it starts over, which sessions and
+requests used the most, and what Claude Code suggests to use less.
+
+![Plan limits, pace, and what used the most](docs/screens/usage.png)
+
+### List and stream
+
+The same agents as a list, with the conversation beside it. `i` shows exact tokens, ids and the
+command to resume a session.
+
+![All sessions and agents as a list](docs/screens/list.png)
+
+Everything that happens in every session, line by line.
+
+![The stream of events](docs/screens/stream.png)
+
+### Nothing running
+
+![The first screen, before any agent has started](docs/screens/empty.png)
+
+### Help
+
+`?` shows every key.
+
+![All keys](docs/screens/help.png)
 
 ## Install
 
